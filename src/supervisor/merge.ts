@@ -1,6 +1,7 @@
 // The merge queue: a done work node joins it (enqueue); merge (git mode) or collect (folder mode) the first queued node
 // into the results, one at a time; run its check after a clean merge; hand a conflict or a failing check to the
-// integrator and verify its answer (integrate); fail a merge and drop it from the integration branch (mergeFailed).
+// integrator and verify its answer (integrate); fail a merge and drop it from the integration branch (mergeFailed); on
+// `sous resume`, drop the merges of nodes cancelled while they merged (dropCutMerges).
 import { INTEGRATOR } from '../contracts/index.ts'
 import type { NodeSpec } from '../contracts/index.ts'
 import { integratorAgent } from '../definitions/index.ts'
@@ -42,6 +43,22 @@ export const enqueue = (log: EventLog, id: string, place: Place, summary: string
   }
   commitAll(cwd, `${id}: ${summary}`)
   log.append({ type: 'merge.queued', node: id, branch })
+}
+
+/** On `sous resume`: a node cancelled while its merge ran, when the supervisor stopped before it reset the integration
+ * branch, still has its merge (clean, or committed by the integrator) on the branch, and nothing merged after it. Reset
+ * it now, once: after the reset its branch is no longer part of the integration branch. A merge done after it ended
+ * means its merge was reset then; that later merge may carry its commits (a worktree cut while they were on the
+ * branch). */
+export const dropCutMerges = (log: EventLog, results: Results) => {
+  for (const n of fold(log.events).nodes.values()) {
+    const m = n.merge
+    if (results.folder || !isFinal(n) || !m?.branch || log.events.some((e) => (e.type === 'merge.done' || e.type === 'merge.failed') && e.node === n.spec.id)) continue
+    if (log.events.some((e) => e.type === 'merge.done' && e.seq > n.endSeq!)) continue
+    const { path } = results.integrationTree()
+    const onto = mergedOnto(path, m.branch) ?? (m.conflict && !hasChanges(path, m.branch) ? m.conflict.onto : undefined)
+    if (onto) resetTo(path, onto)
+  }
 }
 
 /** Drop the node's merge from the integration branch and fail the node; its parent hears of it. */

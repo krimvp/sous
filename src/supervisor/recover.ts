@@ -1,13 +1,13 @@
-// `sous resume`: close the turns a stopped supervisor left open (closeTurn), stop again at the budget, drop the merges
-// of nodes cancelled while they merged, send the workers' questions not yet sent, resume the lead runner and hand it
-// again every delivery it did not answer (recover).
+// `sous resume`: close the turns a stopped supervisor left open (closeTurn), stop again at the budget, have the merge
+// queue drop the merges of nodes cancelled while they merged, send the workers' questions not yet sent, resume the
+// lead runner and hand it again every delivery it did not answer (recover).
 import { readFileSync } from 'node:fs'
 import type { NodeSpec, ParsedTurn } from '../contracts/index.ts'
 import { callKey, isFinal } from '../run/index.ts'
 import type { TurnState } from '../run/index.ts'
-import { hasChanges, mergedOnto, resetTo } from '../workspace/index.ts'
 import type { Context } from './context.ts'
 import type { Leads } from './leads.ts'
+import { dropCutMerges } from './merge.ts'
 import { ask, turnAlive } from './turns.ts'
 
 /** Close a turn the last supervisor left without `turn.ended`: record its result (a lead's turn: its lead result) if its
@@ -39,7 +39,7 @@ const closeTurn = async (ctx: Context, spec: NodeSpec, t: TurnState) => {
 }
 
 export const recover = async (ctx: Context, leads: Leads) => {
-  const { folder, log, current, agentOf, integrationTree } = ctx
+  const { log, current, agentOf, results } = ctx
   const { runner, send } = leads
   for (const n of current().nodes.values()) {
     for (const t of n.turns) if (!t.ended) await closeTurn(ctx, n.spec, t)
@@ -49,18 +49,7 @@ export const recover = async (ctx: Context, leads: Leads) => {
   ctx.checkBudget()
   if (ctx.stopping) return
   const state = current()
-  // A node cancelled while its merge ran, when the supervisor stopped before it reset the integration branch: its merge
-  // (clean, or committed by the integrator) is still on the branch, and nothing merged after it. Reset it now, once:
-  // after the reset its branch is no longer part of the integration branch. A merge done after it ended means its
-  // merge was reset then; that later merge may carry its commits (a worktree cut while they were on the branch).
-  for (const n of state.nodes.values()) {
-    const m = n.merge
-    if (folder || !isFinal(n) || !m?.branch || log.events.some((e) => (e.type === 'merge.done' || e.type === 'merge.failed') && e.node === n.spec.id)) continue
-    if (log.events.some((e) => e.type === 'merge.done' && e.seq > n.endSeq!)) continue
-    const { path } = integrationTree()
-    const onto = mergedOnto(path, m.branch) ?? (m.conflict && !hasChanges(path, m.branch) ? m.conflict.onto : undefined)
-    if (onto) resetTo(path, onto)
-  }
+  dropCutMerges(log, results)
   for (const n of state.nodes.values()) {
     // A worker's question recorded as its result but not yet sent to its parent.
     const last = n.turns.at(-1)
