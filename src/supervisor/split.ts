@@ -10,7 +10,7 @@ import { inboxPrompt, recoveryPrompt, splitRequest, SPLITTER_BRIEF, splitterProm
 import { childrenOf, isFinal } from '../run/index.ts'
 import type { InboxMessage } from '../run/index.ts'
 import { createNodeWorktree, head, linkedFolder, resetTo } from '../workspace/index.ts'
-import { SUPERVISOR } from './context.ts'
+import { SUPERVISOR } from './commands.ts'
 import type { Context } from './context.ts'
 import { depthOf, notesFor, refusal } from './policy.ts'
 import { exitedText, resumable, runTurn } from './turns.ts'

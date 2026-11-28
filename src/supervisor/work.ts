@@ -20,7 +20,7 @@ const MAX_FIX_ROUNDS = 2
  * without a result is resumed with a recovery note. Every turn resumes the node's established session (`resumable`);
  * without one the node starts again from its brief, with every message it was given. */
 export const runWork = async (ctx: Context, spec: NodeSpec) => {
-  const { workspace, runDir, runId, folder, log, current, nodeNow, agentOf, fail, nodeFolder, integrationTree, resultsDir } = ctx
+  const { workspace, runDir, runId, folder, log, commandsDir, current, nodeNow, agentOf, fail, nodeFolder, integrationTree, resultsDir } = ctx
   const state = current()
   const node = state.nodes.get(spec.id)!
   // A recorded result settles without the agent; only a new turn needs it to be available.
@@ -65,7 +65,7 @@ export const runWork = async (ctx: Context, spec: NodeSpec) => {
       t = await runTurn(ctx, spec, agent, turn, sessionId ? prompt(messages) : brief(messages), cwd, sessionId, recovery)
     }
     // Messages the worker read during the turn must not resume it: take its last commands before looking at its inbox.
-    if (!ctx.stopping) readCommands(ctx)
+    if (!ctx.stopping) readCommands(log, commandsDir)
     recorded = undefined
     recovery = false
     if (ctx.stopping || isFinal(nodeNow(spec.id))) return

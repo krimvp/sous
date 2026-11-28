@@ -7,8 +7,8 @@ import { basename, join } from 'node:path'
 import type { CreateLeadRunner, Event, HarnessName, WorkerAdapter } from '../contracts/index.ts'
 import { agentFor } from '../definitions/index.ts'
 import type { Agent, Unavailable } from '../definitions/index.ts'
-import { fold, openLog, overBudget } from '../run/index.ts'
-import type { NodeState, RunState } from '../run/index.ts'
+import { fold, overBudget } from '../run/index.ts'
+import type { EventLog, NodeState, RunState } from '../run/index.ts'
 import { createIntegration, currentBranch, ensureRepo } from '../workspace/index.ts'
 import { createProcesses } from './processes.ts'
 import type { Processes } from './processes.ts'
@@ -35,10 +35,6 @@ export interface SupervisorOptions {
 
 /** A turn whose output has not grown for this long is reported once with `turn.stalled`; it keeps running. */
 const STALL_MS = 10 * 60_000
-/** Sender of the integrator's and the splitter's requests. */
-export const SUPERVISOR = 'supervisor'
-
-export type EventLog = ReturnType<typeof openLog>
 
 export interface Context {
   readonly workspace: string

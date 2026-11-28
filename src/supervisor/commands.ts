@@ -5,26 +5,30 @@ import { join } from 'node:path'
 import { commandRefusal, sendRefusal } from '../commands/index.ts'
 import { PERSON } from '../contracts/index.ts'
 import type { Command } from '../contracts/index.ts'
-import { isFinal } from '../run/index.ts'
-import { SUPERVISOR } from './context.ts'
-import type { Context } from './context.ts'
+import { fold, isFinal } from '../run/index.ts'
+import type { EventLog, NodeState } from '../run/index.ts'
 
+/** Sender of the supervisor's own messages: the integrator's and the splitter's requests, and a refused send's note. */
+export const SUPERVISOR = 'supervisor'
 /** The body of the message `sous approve <lead>` sends to a lead whose split waits for approval. */
 const SPLIT_APPROVED = 'The person approved the proposed split.'
 
+/** The urgent message that stops a node's running turn or check: one it has not read. A worker that read it during
+ * its turn (`sous receive`) goes on. */
+export const unreadUrgent = (n: NodeState) => n.inbox.find((m) => m.mode === 'interrupt' && m.seq > (n.read?.upTo ?? 0))
+
 // A command's effect is appended with the command file's name before the file is removed, so a crash in between
 // neither loses the command nor applies it twice.
-export const readCommands = (ctx: Context) => {
-  const { commandsDir, log } = ctx
+export const readCommands = (log: EventLog, commandsDir: string) => {
   for (const file of readdirSync(commandsDir).filter((f) => f.endsWith('.json')).sort()) {
     const path = join(commandsDir, file)
-    if (!log.events.some((e) => 'command' in e && e.command === file)) apply(ctx, path, file)
+    if (!log.events.some((e) => 'command' in e && e.command === file)) apply(log, path, file)
     rmSync(path, { force: true })
   }
 }
 
-const apply = (ctx: Context, path: string, command: string) => {
-  const { log, current } = ctx
+const apply = (log: EventLog, path: string, command: string) => {
+  const current = () => fold(log.events)
   let cmd: Command | undefined
   try {
     cmd = JSON.parse(readFileSync(path, 'utf8'))

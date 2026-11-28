@@ -8,7 +8,7 @@ import { INTEGRATOR_BRIEF, inboxPrompt, integratorPrompt, mergeRequest, recovery
 import { isFinal } from '../run/index.ts'
 import type { InboxMessage, NodeState, RunState } from '../run/index.ts'
 import { changedFiles, collect, hasChanges, head, merge, mergedOnto, mergeInProgress, resetTo, uncommitted, withConflictMarkers } from '../workspace/index.ts'
-import { SUPERVISOR } from './context.ts'
+import { SUPERVISOR } from './commands.ts'
 import type { Context } from './context.ts'
 import { check, exitedText, resumable, runTurn } from './turns.ts'
 

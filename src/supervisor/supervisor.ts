@@ -8,7 +8,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { PERSON } from '../contracts/index.ts'
 import type { NodeSpec } from '../contracts/index.ts'
 import { budgetRefusal, childrenOf, completedText, fold, isFinal, openLog } from '../run/index.ts'
-import { readCommands } from './commands.ts'
+import { readCommands, unreadUrgent } from './commands.ts'
 import { createContext } from './context.ts'
 import type { SupervisorOptions } from './context.ts'
 import { createLeads } from './leads.ts'
@@ -79,7 +79,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
     for (;;) {
       const before = log.events.length
       const changed = () => log.events.length !== before
-      if (!ctx.stopping) readCommands(ctx)
+      if (!ctx.stopping) readCommands(log, ctx.commandsDir)
       const state = current()
       if (state.status !== 'running') return state.status
       checkBudget()
@@ -93,8 +93,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
       // Stop the work of finished (cancelled or abandoned) nodes; interrupt workers that have an urgent message.
       for (const [pid, g] of groups) {
         const n = state.nodes.get(g.node)!
-        // An urgent message the worker already read during its turn does not stop it.
-        const urgent = n.inbox.find((m) => m.mode === 'interrupt' && m.seq > (n.read?.upTo ?? 0))
+        const urgent = unreadUrgent(n)
         const serving = splitter.splitFor.get(g.node)
         const orphaned = serving !== undefined && isFinal(state.nodes.get(serving)) ? serving : undefined
         if (!isFinal(n) && !urgent && !orphaned) continue
