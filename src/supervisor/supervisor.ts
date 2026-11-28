@@ -15,7 +15,7 @@ import { enqueue, mergeNext } from './merge.ts'
 import { closeOpenTurns, recover } from './recover.ts'
 import { createResults } from './results.ts'
 import { createSplitter } from './split.ts'
-import { agentOf, createTurns } from './turns.ts'
+import { createTurns } from './turns.ts'
 import { runWork } from './work.ts'
 
 export interface SupervisorOptions {
@@ -196,8 +196,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
       for (const [pid, g] of turns.live) {
         const n = state.nodes.get(g.node)!
         const urgent = unreadUrgent(n)
-        const serving = splitter.splitFor.get(g.node)
-        const orphaned = serving !== undefined && isFinal(state.nodes.get(serving)) ? serving : undefined
+        const orphaned = splitter.orphanedBy(state, g.node)
         if (!isFinal(n) && !urgent && !orphaned) continue
         const t = n.turns.find((t) => t.number === g.turn)
         if (t && !t.interrupted && !t.ended) {
@@ -230,12 +229,9 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
       }
 
       for (const n of nodes) if (n.spec.kind === 'lead') leads.routeLead(state, n)
-      // A lead on a CLI harness with deliveries to answer (or a recorded result to settle) gets its turns.
       for (const n of nodes) {
         const id = n.spec.id
-        if (n.spec.kind !== 'lead' || isFinal(n) || !n.delivered.length || n.idle || leadTurns.has(id)) continue
-        const agent = agentOf(state, n, unavailable)
-        if (typeof agent === 'string' || agent.runs === 'lead') continue
+        if (leadTurns.has(id) || !leads.wantsTurns(state, n)) continue
         leadTurns.set(id, leads.driveLead(id)
           .catch((err) => { if (!signal.aborted && !isFinal(nodeNow(id))) leads.abandon(current(), id, `supervisor error: ${(err as Error).message}`) })
           .finally(() => leadTurns.delete(id)))

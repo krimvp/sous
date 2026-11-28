@@ -273,6 +273,14 @@ export function createLeads(deps: LeadsDeps, wake: () => void, createLeadRunner:
     }
   }
 
+  /** Whether lead `n` runs on a CLI harness and has deliveries to answer (or a recorded result to settle), so it needs
+   * its turns (`driveLead`). */
+  const wantsTurns = (state: RunState, n: NodeState) => {
+    if (n.spec.kind !== 'lead' || isFinal(n) || !n.delivered.length || n.idle) return false
+    const agent = agentOf(state, n)
+    return typeof agent !== 'string' && agent.runs !== 'lead'
+  }
+
   /** Stop in the runner every lead that was cancelled or abandoned, once. */
   const cancelInRunner = (nodes: NodeState[]) => {
     for (const n of nodes) {
@@ -289,5 +297,5 @@ export function createLeads(deps: LeadsDeps, wake: () => void, createLeadRunner:
     await runner?.close()
   }
 
-  return { runner, routeLead, send, cancelInRunner, driveLead, abandon, close }
+  return { runner, routeLead, send, wantsTurns, cancelInRunner, driveLead, abandon, close }
 }

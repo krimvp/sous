@@ -1,6 +1,6 @@
 // The splitter: take a splitter agent's first requested split (splitNext), run its standing node in its own worktree or
 // folder until it writes a proposal that is valid as a spawn of the lead (split), and read the proposal file. Owns
-// splitFor, the lead each splitter's running turn works for, so the main loop can stop it when that lead finishes.
+// splitFor, the lead each splitter's running turn works for, and says when that turn must stop (orphanedBy).
 import { mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { MAX_CHILDREN, roleNode, SPLITTER } from '../contracts/index.ts'
@@ -8,7 +8,7 @@ import type { ChildSpec } from '../contracts/index.ts'
 import { childAgents, roleChoices } from '../definitions/index.ts'
 import { inboxPrompt, recoveryPrompt, splitRequest, SPLITTER_BRIEF, splitterPrompt } from '../prompts/index.ts'
 import { childrenOf, fold, isFinal } from '../run/index.ts'
-import type { InboxMessage } from '../run/index.ts'
+import type { InboxMessage, RunState } from '../run/index.ts'
 import { head, resetTo } from '../workspace/index.ts'
 import { SUPERVISOR } from './commands.ts'
 import type { LeadsDeps } from './leads.ts'
@@ -133,5 +133,11 @@ export function createSplitter(deps: LeadsDeps) {
     }
   }
 
-  return { splitNext, splitFor: splitFor as ReadonlyMap<string, string> }
+  /** The lead that splitter node `node`'s running turn works for, once that lead has finished: the turn must stop. */
+  const orphanedBy = (state: RunState, node: string) => {
+    const lead = splitFor.get(node)
+    return lead !== undefined && isFinal(state.nodes.get(lead)) ? lead : undefined
+  }
+
+  return { splitNext, orphanedBy }
 }
