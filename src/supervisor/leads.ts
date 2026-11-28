@@ -1,42 +1,65 @@
 // Leads: the LeadHost given to the lead runner (tool calls, read tools, settled turns), routing to each lead (its brief,
 // messages, child outcomes, retries and idle reminders, coalesced into one delivery while the lead is busy or what
 // waits needs no answer), recording and handing deliveries to the runner, the turns of a lead on a CLI harness
-// (driveLead), abandoning a lead that cannot go on, and cancelling finished leads in the runner. Owns the runner and the
-// sets of leads abandoned and cancelled there.
+// (driveLead), abandoning a lead that cannot go on, cancelling finished leads in the runner, and closing it once the run
+// is over (close). Owns the runner and the sets of leads abandoned and cancelled there.
 import { PERSON, SPLITTER } from '../contracts/index.ts'
 import type { CreateLeadRunner, Event, LeadCall, LeadHost } from '../contracts/index.ts'
 import { childAgents, roleChoices } from '../definitions/index.ts'
 import type { Agent } from '../definitions/index.ts'
 import { HARNESS_LEAD_ROLE, idleReminder, leadBrief, leadMessageText, leadTurnPrompt, outcomeText, retryPrompt, splitApproval } from '../prompts/index.ts'
-import { ancestors, callKey, childrenOf, isFinal, roleAgent } from '../run/index.ts'
-import type { NodeState, RunState, TurnState } from '../run/index.ts'
-import { linkedFolder, listFiles, readText } from '../workspace/index.ts'
+import type { Unavailable } from '../definitions/index.ts'
+import { ancestors, callKey, childrenOf, fold, isFinal, roleAgent } from '../run/index.ts'
+import type { EventLog, NodeState, RunState, TurnState } from '../run/index.ts'
+import { listFiles, readText } from '../workspace/index.ts'
 import type { Root } from '../workspace/index.ts'
-import type { Context } from './context.ts'
 import { accepted, depthOf, notesFor, refusal } from './policy.ts'
-import { exitedText, MAX_RECOVERIES, resumable, runTurn } from './turns.ts'
+import type { Results } from './results.ts'
+import { agentOf as agentFor, exitedText, MAX_RECOVERIES } from './turns.ts'
+import type { Turns } from './turns.ts'
 
 const MAX_REMINDERS = 2
 
 export type Leads = ReturnType<typeof createLeads>
 
-export function createLeads(ctx: Context, createLeadRunner: CreateLeadRunner | undefined) {
-  const { workspace, runDir, folder, unavailable, log, current, nodeNow, agentOf, fail, nodeFolder, resultsDir } = ctx
+/** What leads (and the splitter) use: the log, whether the run is stopping, the workspace and run folder, what is
+ * unavailable to run an agent, the results they read and work beside, and the turns that run a lead on a CLI harness
+ * or a splitter. */
+export interface LeadsDeps {
+  log: EventLog
+  signal: AbortSignal
+  workspace: string
+  runDir: string
+  unavailable: Unavailable
+  results: Results
+  turns: Turns
+}
+
+/** `wake`: wakes the main loop, since what a lead just did may let a node start. */
+export function createLeads(deps: LeadsDeps, wake: () => void, createLeadRunner: CreateLeadRunner | undefined) {
+  const { log, signal, workspace, runDir, unavailable, turns } = deps
+  const { folder, resultsDir, resultsPlace } = deps.results
+  const current = () => fold(log.events)
+  const nodeNow = (id: string) => current().nodes.get(id)!
+  const agentOf = (state: RunState, node: NodeState) => agentFor(state, node, unavailable)
+  const fail = (node: string, reason: string) => void log.append({ type: 'node.failed', node, reason })
+  // Set once the run is over: later tool calls and turns of a closing runner are not recorded.
+  let closed = false
 
   const host: LeadHost = {
     act(node, callId, call) {
-      if (ctx.closed) return 'refused: the run is over'
+      if (closed) return 'refused: the run is over'
       const state = current()
       const recorded = state.calls.get(callKey(node, callId))
       if (recorded !== undefined) return recorded
       const why = refusal(state, node, call)
       const result = why ? `refused: ${why}` : accepted(state, node, call, state.nodes.get(node)!.spec.parent ?? PERSON)
       log.append({ type: 'lead.call', node, callId, call, ok: !why, result })
-      ctx.wakeUp()
+      wake()
       return result
     },
     read(node, callId, call) {
-      if (ctx.closed) return 'refused: the run is over'
+      if (closed) return 'refused: the run is over'
       let text: string
       let bytes = 0
       let refused: string | undefined
@@ -57,10 +80,9 @@ export function createLeads(ctx: Context, createLeadRunner: CreateLeadRunner | u
     settled(node, turn) {
       const { requestId, status, text, model, usage } = turn
       // After a crash the runner may report a delivery a second time; the first report stands.
-      if (ctx.closed || log.events.some((e) => e.type === 'lead.turn' && e.node === node && e.requestId === requestId)) return
+      if (closed || log.events.some((e) => e.type === 'lead.turn' && e.node === node && e.requestId === requestId)) return
       log.append({ type: 'lead.turn', node, requestId, status, text, model, ...(usage ? { usage } : {}) })
-      ctx.checkBudget()
-      ctx.wakeUp()
+      wake()
     },
   }
   const runner = createLeadRunner?.({ runDir, host })
@@ -85,12 +107,12 @@ export function createLeads(ctx: Context, createLeadRunner: CreateLeadRunner | u
   /** Hand a recorded delivery to the runner; a repeated requestId is ignored there. A lead on a CLI harness gets it in its
    * next turn (`driveLead`); an urgent one stops its running turn first (the main loop, as for a worker). */
   const send = (lead: NodeState, agent: Agent, requestId: string, text: string, mode: 'queue' | 'interrupt') => {
-    if (agent.runs !== 'lead') return ctx.wakeUp()
+    if (agent.runs !== 'lead') return wake()
     const node = lead.spec.id
     runner!.deliver(node, text, { requestId, mode, model: agent.model }).catch((err) => {
-      if (ctx.closed || isFinal(nodeNow(node))) return
+      if (closed || isFinal(nodeNow(node))) return
       abandon(current(), node, `lead runner: ${(err as Error).message}`)
-      ctx.wakeUp()
+      wake()
     })
   }
 
@@ -210,7 +232,7 @@ export function createLeads(ctx: Context, createLeadRunner: CreateLeadRunner | u
     let missed = 0
     let first = true
     for (;;) {
-      if (ctx.stopping) return
+      if (signal.aborted) return
       const state = current()
       const lead = state.nodes.get(id)!
       if (isFinal(lead)) return
@@ -225,7 +247,7 @@ export function createLeads(ctx: Context, createLeadRunner: CreateLeadRunner | u
         const covered = pending.filter((d) => d.seq < since).map((d) => d.requestId)
         if (covered.length) {
           settleLead(id, applied, agent, covered)
-          ctx.wakeUp()
+          wake()
           continue
         }
       }
@@ -237,18 +259,26 @@ export function createLeads(ctx: Context, createLeadRunner: CreateLeadRunner | u
         return abandon(state, id, `a supervisor stop cut its turn short after ${MAX_RECOVERIES} recoveries`)
       }
       const { results, skipped } = callResults(state, id)
-      const { sessionId } = resumable(ctx, lead.turns)
+      const { sessionId } = turns.resumable(lead.turns)
       const prompt = leadTurnPrompt(pending.map((d) => d.text), results, skipped, sessionId ? cut : undefined, applied?.number)
       const out = resultsDir()
-      const cwd = folder ? linkedFolder(nodeFolder(id), workspace, out) : out
+      const cwd = resultsPlace(id)
       const number = lead.turns.length + 1
-      const t = await runTurn(ctx, lead.spec, agent, number, prompt, cwd, sessionId, recovery,
+      const t = await turns.run(lead.spec, agent, number, prompt, cwd, sessionId, recovery,
         { system: HARNESS_LEAD_ROLE, ...(folder ? { readable: [workspace, out] } : {}) })
-      if (ctx.stopping || isFinal(nodeNow(id))) return
+      if (signal.aborted || isFinal(nodeNow(id))) return
       if (t.exited?.quiet) return abandon(current(), id, exitedText(number, t.exited))
       if (t.lead || nodeNow(id).turns.find((x) => x.number === number)?.interrupted) continue
       if (++missed === 2) return abandon(current(), id, `turn ${number} ended without a lead result, as did the one before${t.exited ? `; ${t.exited.stderr}` : ''}`)
     }
+  }
+
+  /** Whether lead `n` runs on a CLI harness and has deliveries to answer (or a recorded result to settle), so it needs
+   * its turns (`driveLead`). */
+  const wantsTurns = (state: RunState, n: NodeState) => {
+    if (n.spec.kind !== 'lead' || isFinal(n) || !n.delivered.length || n.idle) return false
+    const agent = agentOf(state, n)
+    return typeof agent !== 'string' && agent.runs !== 'lead'
   }
 
   /** Stop in the runner every lead that was cancelled or abandoned, once. */
@@ -261,5 +291,11 @@ export function createLeads(ctx: Context, createLeadRunner: CreateLeadRunner | u
     }
   }
 
-  return { runner, routeLead, send, cancelInRunner, driveLead, abandon }
+  /** The run is over: record nothing more from the runner, and close it. */
+  const close = async () => {
+    closed = true
+    await runner?.close()
+  }
+
+  return { runner, routeLead, send, wantsTurns, cancelInRunner, driveLead, abandon, close }
 }

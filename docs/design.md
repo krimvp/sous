@@ -210,7 +210,7 @@ harness leads once it is certified for it.
   (`SOUS_HARNESS=<name> npm run certify`); a lead child naming one is refused like any invalid spawn. A lead's brief
   offers lead-certified harness agents for lead children only when the run defines them, so a run's choices stay the
   person's.
-- **A turn** is an ordinary harness turn (`runTurn`: its process group, output file, session, stall watch and recovery)
+- **A turn** is an ordinary harness turn (`turns.run`: its process group, output file, session, stall watch and recovery)
   with `TurnSpec.lead {system, readable?}`: the lead's role (`HARNESS_LEAD_ROLE` in `src/prompts/lead.ts`, sharing its rules,
   `LEAD_RULES` in `src/contracts/leads.ts`, with the in-process role) as the system prompt where the harness can replace it, else before the first prompt; read only,
   no MCP server, no `SOUS_*` identity; and a structured `LeadResult {answer, calls}` at the end

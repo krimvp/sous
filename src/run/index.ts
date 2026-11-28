@@ -4,4 +4,5 @@ export {
   ancestors, awaitsSplitApproval, budgetRefusal, budgetResume, callKey, childNode, childrenOf, completedText, eventMessage, failedChecks, fold, isFinal,
   overBudget, roleAgent, turnCost, usd,
 } from './state.ts'
+export type { EventLog } from './log.ts'
 export type { CheckState, InboxMessage, NodeState, RunState, SplitState, TurnState } from './state.ts'

@@ -86,7 +86,7 @@ src/cli.ts (cli, adapters, lead)                    src/mcp.ts (commands, run, c
 - **Contracts import nothing.** Every side of a boundary uses the same types, and a contract pulls in no code. A change
   to a contract changes a boundary, so update every side and the design in the same change.
 - **The supervisor gets its workers and its leads handed to it.** It imports no adapter, no lead runner, no exporter,
-  no UI and no CLI. `SupervisorOptions` (in `supervisor/context.ts`) carries `getAdapter` and `createLeadRunner`, and
+  no UI and no CLI. `SupervisorOptions` (in `supervisor/supervisor.ts`) carries `getAdapter` and `createLeadRunner`, and
   the supervisor sees only the `WorkerAdapter` and `LeadRunner` contracts. Tests run the real supervisor with the fakes
   in `test/helpers/`.
 - **The CLI gets the adapters and the lead runner from the program.** `CliDeps` (`cli/deps.ts`) names what
@@ -176,33 +176,35 @@ are harness-neutral and are functions of state; how a harness must give its resu
 ### supervisor
 
 The only writer of a run's state. `index.ts` exports `runSupervisor`, `SupervisorOptions`, `SupervisorOutcome` and
-`stopGroup`. It is one file per concern around a shared `Context`:
+`stopGroup`. It is one file per concern, and `runSupervisor` hands each the values it uses:
 
 | File | What it owns |
 |---|---|
-| `supervisor.ts` | `runSupervisor`: opens the log, builds the context, calls `recover` on `sous resume`, then the main loop (read commands, stop at the budget, stop what must stop, end the run, route leads and gates, start the turns of leads on a CLI harness, merges, splits, work and checks, wait). Ctrl-C and its `finally` stop every process group. |
-| `context.ts` | `SupervisorOptions`, `Context` and `createContext`, with `stop` (stop every group, record the running turns as interrupted) and `checkBudget` (record `budget.reached` and stop once the reported cost reaches the run's budget); `SUPERVISOR`, the sender of the integrator's and the splitter's requests. |
-| `processes.ts` | Process groups: `createProcesses` (the live groups, `terminate`, `runCommand` for checks), `stopGroup`, `turnAlive`, `stderrTail`. |
+| `supervisor.ts` | `SupervisorOptions` and `runSupervisor`: opens the log, builds the parts below, recovers on `sous resume`, then the main loop (read commands, stop at the budget, stop what must stop, end the run, route leads and gates, start the turns of leads on a CLI harness, merges, splits, work and checks, wait). It owns `stop` (abort the run's signal, stop every process group, record the running turns as interrupted) and `checkBudget` (record `budget.reached` and stop once the reported cost reaches the run's budget), which it runs whenever an appended event records a turn's cost (`turn.ended`, `lead.turn`). Ctrl-C and its `finally` stop every process group. |
+| `groups.ts` | Process groups, with no run state: `stopGroup`, `groupExists`, and `createGroups`, the table of live groups that the module which starts them keeps. |
 | `policy.ts` | What a lead may do: `refusal` and `accepted` for each tool call, and the `notesFor` and `depthOf` a brief states. Pure functions of `RunState`. |
-| `commands.ts` | `readCommands`: applies each command file once, checked again against the run as it is. |
-| `turns.ts` | `runTurn` (one worker turn through its adapter, or a lead's turn on a CLI harness: start, session, stall, end, then `checkBudget`), `check` (one command), `ask` (a worker's question to its parent), `MAX_RECOVERIES`, `resumable` (the session a node's next turn resumes: its last established one, else none, and the messages the turns after it took) with `established`. |
-| `leads.ts` | `createLeads`: the `LeadHost` given to the runner, `routeLead` (brief, messages, outcomes, retries, reminders; what needs no answer is held and goes out coalesced with the next delivery), deliveries, `driveLead` (the turns of a lead on a CLI harness, with `settleLead` applying each turn's calls and `refusedCall`), abandoning a lead, `cancelInRunner`. Owns the runner. |
-| `work.ts` | `runWork`: a work node's life (turns, messages, result reminders, recoveries, its acceptance check, queueing it to merge); `runCheckNode`. |
-| `merge.ts` | `mergeNext`: the merge queue (git mode) or collecting (folder mode), the check after a clean merge, and the integrator. |
-| `split.ts` | `createSplitter`: `splitNext` runs a splitter's standing node until it writes a valid proposal; `splitFor` maps each splitter turn to its lead. |
-| `recover.ts` | `recover`: on `sous resume`, closes the turns a stopped supervisor left open (a lead's with its lead result), stops again if they reached the budget, undoes merges of nodes cancelled mid-merge, sends unsent questions, resumes the lead runner and delivers again what it did not answer. |
+| `commands.ts` | `readCommands(log, commandsDir)`: applies each command file once, checked again against the run as it is; `unreadUrgent`, the urgent message that stops a node's running turn or check; `SUPERVISOR`, the sender of the supervisor's own messages. |
+| `checks.ts` | `createChecks`: `run` (one shell check in its own process group, recorded with `check.ended`), `runNode` (a check node, in the folder it is given), `interrupt` (stop a worker's acceptance check for an urgent message). Owns the table of running checks. `askApprovals`: a ready gate asks the person. |
+| `turns.ts` | `createTurns`: `run` (one worker turn through its adapter, or a lead's turn on a CLI harness: start, session, stall, end) and `resumable` (the session a node's next turn resumes: its last established one, else none, and the messages the turns after it took). Owns the table of running turns. Also `agentOf`, `turnAlive` (whether a turn an earlier supervisor started still runs), `ask` (a worker's question to its parent), `MAX_RECOVERIES`. |
+| `work.ts` | `runWork(deps, spec, place)`: a work node's life in the place it is given (turns, messages, result reminders, recoveries, its acceptance check with fix rounds); returns the summary of an accepted `done`. `Place`, `WorkDeps`. |
+| `results.ts` | `createResults`: the integration worktree (`integrationTree`), where the results gather (`resultsDir`), where a work node works (`placeFor`: its worktree, or folder mode's folder) and where a node that works in the results runs (`resultsPlace`), and `holdForMerge` and `holdForCheck`: one merge, or any number of check nodes, never both. |
+| `merge.ts` | `enqueue` (a done node joins the queue: its branch checked, its worktree committed, `merge.queued`), `mergeNext` (the merge queue in git mode or collecting in folder mode, the check after a clean merge, and the integrator), `dropCutMerges` (on `sous resume`, the merges of nodes cancelled while they merged). `MergeDeps`. |
+| `leads.ts` | `createLeads(deps, wake, createLeadRunner)`: the `LeadHost` given to the runner, `wantsTurns` (a lead on a CLI harness with deliveries to answer), `routeLead` (brief, messages, outcomes, retries, reminders; what needs no answer is held and goes out coalesced with the next delivery), deliveries, `driveLead` (the turns of a lead on a CLI harness, with `settleLead` applying each turn's calls and `refusedCall`), abandoning a lead, `cancelInRunner`, `close`. Owns the runner. `LeadsDeps`. |
+| `split.ts` | `createSplitter`: `splitNext` runs a splitter's standing node until it writes a valid proposal; `orphanedBy` names the finished lead whose splitter turn must stop, from `splitFor`, which maps each splitter turn to its lead. |
+| `recover.ts` | On `sous resume`: `closeOpenTurns` closes the turns a stopped supervisor left open (a lead's with its lead result); the main loop then checks the budget; `recover` has the merge queue drop the merges of nodes cancelled mid-merge, sends unsent questions, resumes the lead runner and delivers again what it did not answer. |
 
-**The context.** `createContext(opts, log)` builds one `Context` per run: the resolved options (`workspace`, `runDir`,
-`runId`, `getAdapter`, `unavailable`, `graceMs`, `stallMs`), the `log`, `commandsDir`, `folder` (folder mode), the
-`stopping`, `closed` and `budgetStop` flags, `stop` and `checkBudget`, `wakeUp` (wakes the main loop), `processes`, and helpers: `current()` (the fold of the
-log, computed on each call), `nodeNow`, `agentOf`, `complete`, `fail`, `nodeFolder`, `integrationTree` and
-`resultsDir`. A concern is plain functions that take the context (`runWork(ctx, spec)`, `mergeNext(ctx)`). A concern
-that keeps state of its own is a factory: `createLeads(ctx, createLeadRunner)` keeps the runner and the leads it
-abandoned or cancelled; `createSplitter(ctx)` keeps `splitFor`. Read `ctx.stopping` after every `await`.
+**The parts.** `runSupervisor` builds each part once per run and gives it what it uses: the `log`, the run's
+`AbortSignal` (aborted once the run stops: read `signal.aborted` after every `await`), options such as `workspace`,
+`runDir` and `unavailable`, and the parts it calls (`turns`, `checks`, `results`). A part that keeps state is a
+factory: `createTurns` and `createChecks` keep their tables of process groups, `createResults` the integration
+worktree and who holds the results, `createLeads` the runner and the leads it abandoned or cancelled,
+`createSplitter` `splitFor`. The rest are functions whose file declares what they take (`WorkDeps`, `MergeDeps`,
+`LeadsDeps`). No part reads the main loop's state: each table of process groups has one writer, and the main loop reads
+the tables to stop what must stop.
 
 **Import order.** Within the module each file imports only files earlier in this order, so there are no cycles:
-`processes`, `policy`; `context`; `commands`, `turns`; `leads`, `work`, `merge`, `split`; `recover`; `supervisor`. The
-structure test does not check this order.
+`groups`, `policy`, `commands`; `checks`, `turns`; `work`; `results`; `merge`, `leads`; `split`; `recover`;
+`supervisor`. The structure test does not check this order.
 
 The supervisor must not import adapters, the lead runner, the exporters, the UI or the CLI, and must not print: what
 the person sees goes through `onEvent`.
@@ -275,7 +277,7 @@ The sous commands. `index.ts` exports `main` and `CliDeps`.
    `run.created` and `node.added` with `openLog`. It closes the log and calls `runSupervisor` with `deps.getAdapter`,
    `deps.createLeadRunner` and `printer` as `onEvent`.
 3. **The supervisor starts.** `runSupervisor` (`supervisor/supervisor.ts`) opens the log again, which takes the lock,
-   builds the `Context`, and calls `createLeads` (which calls `createLeadRunner`, here `openLeadRunner` in
+   builds its parts (`createTurns`, `createChecks`, `createResults`), and calls `createLeads` (which calls `createLeadRunner`, here `openLeadRunner` in
    `lead/runner.ts`) and `createSplitter`. Each pass of the main loop runs `readCommands` and folds the log with
    `current()`.
 4. **A lead delivery.** `routeLead` (`supervisor/leads.ts`) composes the lead's brief with `leadBrief`
@@ -284,13 +286,14 @@ The sous commands. `index.ts` exports `main` and `CliDeps`.
    the call with `refusal` (`supervisor/policy.ts`) and appends `lead.call` with the result from `accepted`. The fold
    (`fold` in `run/state.ts`, case `lead.call`) adds the children; nothing else is needed. When the model answers, the
    runner calls `host.settled`, which appends `lead.turn`.
-6. **A worker turn.** The main loop starts a ready work child with `runWork` (`supervisor/work.ts`). In git mode it
-   creates the node's worktree (`createNodeWorktree`), composes the brief (`composeBrief`) and calls `runTurn`
-   (`supervisor/turns.ts`). `runTurn` calls the adapter's `start` (for example `claude` in `adapters/claude.ts`, which
+6. **A worker turn.** The main loop makes a ready work child's place with `placeFor` (`supervisor/results.ts`; in git
+   mode its worktree, from `createNodeWorktree`) and starts it with `runWork` (`supervisor/work.ts`), which composes
+   the brief (`composeBrief`) and calls `turns.run` (`supervisor/turns.ts`). That calls the adapter's `start` (for example `claude` in `adapters/claude.ts`, which
    uses `spawnTurn` and `sousServer` from `adapters/common.ts`), appends `turn.started`, watches the output file, and
    when the process exits appends `turn.ended` with what `parse` read.
-7. **The merge.** After a `done` result, `runWork` runs the node's acceptance check if it has one (`check`), commits
-   the worktree (`commitAll`) and appends `merge.queued`. The main loop calls `mergeNext` (`supervisor/merge.ts`), which
+7. **The merge.** After a `done` result, `runWork` runs the node's acceptance check if it has one (`checks.run`) and
+   returns. The main loop hands the node to `enqueue` (`supervisor/merge.ts`), which commits the worktree
+   (`commitAll`) and appends `merge.queued`, and later calls `mergeNext` (`supervisor/merge.ts`), which
    merges the branch into the integration worktree (`merge` in `workspace/git.ts`), runs the check again there, and
    appends `merge.done`. The fold completes the node.
 8. **The outcome.** On the next pass `routeLead` delivers the child's outcome (`outcomeText`). The lead calls
@@ -307,7 +310,8 @@ main loop and after each worker turn, and appends the event (a `message`, `node.
 `inbox.read` or `command.refused`) before it removes the file.
 
 **Resume.** `sous resume` runs `resumeRun` (`cli/run.ts`), and `runSupervisor` with `resume: true` takes over the lock
-and calls `recover` (`supervisor/recover.ts`) before the main loop.
+and calls `closeOpenTurns` and `recover` (`supervisor/recover.ts`), with a budget check between them, before the main
+loop.
 
 ## Where to change what
 
