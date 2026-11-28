@@ -7,13 +7,13 @@ import { MAX_CHILDREN, roleNode, SPLITTER } from '../contracts/index.ts'
 import type { ChildSpec } from '../contracts/index.ts'
 import { childAgents, roleChoices } from '../definitions/index.ts'
 import { inboxPrompt, recoveryPrompt, splitRequest, SPLITTER_BRIEF, splitterPrompt } from '../prompts/index.ts'
-import { childrenOf, isFinal } from '../run/index.ts'
+import { childrenOf, fold, isFinal } from '../run/index.ts'
 import type { InboxMessage } from '../run/index.ts'
-import { createNodeWorktree, head, linkedFolder, resetTo } from '../workspace/index.ts'
+import { head, resetTo } from '../workspace/index.ts'
 import { SUPERVISOR } from './commands.ts'
-import type { Context } from './context.ts'
+import type { LeadsDeps } from './leads.ts'
 import { depthOf, notesFor, refusal } from './policy.ts'
-import { exitedText } from './turns.ts'
+import { agentOf, exitedText } from './turns.ts'
 
 /** The parts in a proposal file, or why there are none. */
 function readProposal(file: string): ChildSpec[] | string {
@@ -27,8 +27,11 @@ function readProposal(file: string): ChildSpec[] | string {
   return Array.isArray(parts) ? parts : `${file} must hold a JSON object {"parts": [...]}`
 }
 
-export function createSplitter(ctx: Context) {
-  const { workspace, runDir, runId, folder, unavailable, log, current, nodeNow, agentOf, nodeFolder, resultsDir } = ctx
+export function createSplitter(deps: LeadsDeps) {
+  const { log, signal, runDir, unavailable, turns } = deps
+  const { folder, resultsDir, placeFor } = deps.results
+  const current = () => fold(log.events)
+  const nodeNow = (id: string) => current().nodes.get(id)!
 
   // By splitter node, the lead whose split its running turn works on: the turn stops when that lead finishes.
   const splitFor = new Map<string, string>()
@@ -47,7 +50,7 @@ export function createSplitter(ctx: Context) {
     try {
       await split(id, agent, roleNode(SPLITTER, agent), failed)
     } catch (err) {
-      if (!ctx.stopping) failed(`supervisor error: ${(err as Error).message}`)
+      if (!signal.aborted) failed(`supervisor error: ${(err as Error).message}`)
     }
   }
 
@@ -65,13 +68,7 @@ export function createSplitter(ctx: Context) {
     const file = join(runDir, 'splits', `${id}.json`)
     // Git mode: its own worktree, reset to the integration branch for each request. Folder mode: its own folder with the
     // links workspace/ and results/, which always show the current results.
-    let cwd = nodeFolder(node)
-    if (folder) linkedFolder(cwd, workspace, results)
-    else {
-      const tree = createNodeWorktree(workspace, runId, runDir, node, head(results))
-      if (tree.base) log.append({ type: 'worktree.created', node, branch: tree.branch, path: tree.path, base: tree.base })
-      cwd = tree.path
-    }
+    const { cwd } = placeFor(node)
     // A splitter takes its splits one at a time in request order, so this one's messages are those after it was requested
     // and after every other split of this splitter settled: a lead requested while an earlier split ran must not count
     // that split's messages.
@@ -95,7 +92,7 @@ export function createSplitter(ctx: Context) {
     // After a restart, the splitter's last turn may have answered (or been cut short) already.
     let first = true
     for (;;) {
-      if (ctx.stopping) return
+      if (signal.aborted) return
       const state = current()
       const sp = state.nodes.get(node)!
       if (isFinal(sp)) return failed(`splitter ${node} ${sp.status}`)
@@ -104,10 +101,10 @@ export function createSplitter(ctx: Context) {
       first = false
       let result = recorded ? last.result : undefined
       if (!result) {
-        const runs = agentOf(state, sp)
+        const runs = agentOf(state, sp, unavailable)
         if (typeof runs === 'string') return failed(runs)
         // Without an established session the splitter starts again from its role, with every message of this split.
-        const { sessionId } = ctx.turns.resumable(sp.turns)
+        const { sessionId } = turns.resumable(sp.turns)
         // A turn cut short may have stopped before the splitter read its prompt: a recovery turn repeats this split's
         // messages, and so does a first prompt whose request a cut-short turn already took from the inbox.
         const inbox = !sessionId || recorded || !sp.inbox.length ? ours() : sp.inbox
@@ -116,11 +113,11 @@ export function createSplitter(ctx: Context) {
         splitFor.set(node, id)
         let t
         try {
-          t = await ctx.turns.run(sp.spec, runs, sp.turns.length + 1, prompt, cwd, sessionId, !!recorded)
+          t = await turns.run(sp.spec, runs, sp.turns.length + 1, prompt, cwd, sessionId, !!recorded)
         } finally {
           splitFor.delete(node)
         }
-        if (ctx.stopping) return
+        if (signal.aborted) return
         if (isFinal(nodeNow(id))) return failed(`${id} finished before its split`)
         if (t.exited?.quiet) return failed(`the splitter's ${exitedText(sp.turns.length + 1, t.exited)}`)
         result = t.result

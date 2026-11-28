@@ -2,5 +2,5 @@
 // runner, routes messages and records every outcome.
 export { stopGroup } from './groups.ts'
 export { runSupervisor } from './supervisor.ts'
-export type { SupervisorOptions } from './context.ts'
+export type { SupervisorOptions } from './supervisor.ts'
 export type { SupervisorOutcome } from './supervisor.ts'

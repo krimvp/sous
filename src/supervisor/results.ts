@@ -42,8 +42,9 @@ export function createResults(workspace: string, runDir: string, runId: string, 
     if (tree.base) log.append({ type: 'worktree.created', node: id, branch: tree.branch, path: tree.path, base: tree.base })
     return { cwd: tree.path, branch: tree.branch }
   }
-  /** Where check node `id` runs: the results, or in folder mode its own folder linking the workspace and the results. */
-  const checkPlace = (id: string) => (folder ? linkedFolder(nodeFolder(id), workspace, resultsDir()) : resultsDir())
+  /** Where node `id` runs when it works in the results (a check node, a lead on a CLI harness): the results, or in
+   * folder mode its own folder linking the workspace and the results. */
+  const resultsPlace = (id: string) => (folder ? linkedFolder(nodeFolder(id), workspace, resultsDir()) : resultsDir())
 
   // A merge changes the results and a check node tests them, so they take turns.
   let merging = false
@@ -61,5 +62,5 @@ export function createResults(workspace: string, runDir: string, runId: string, 
     return () => void checking--
   }
 
-  return { folder, nodeFolder, integrationTree, resultsDir, placeFor, checkPlace, holdForMerge, holdForCheck }
+  return { folder, nodeFolder, integrationTree, resultsDir, placeFor, resultsPlace, holdForMerge, holdForCheck }
 }

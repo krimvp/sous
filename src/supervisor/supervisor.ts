@@ -1,21 +1,45 @@
-// runSupervisor: open the log, build the context, recover on `sous resume`, then the main loop, which is the run's
+// runSupervisor: open the log, build the parts of the supervisor, recover on `sous resume`, then the main loop, which is the run's
 // scheduling policy: read commands, stop at the budget, stop what must stop, fail what is blocked, end the run, route
 // leads and gates, start the turns of leads on a CLI harness, merges, splits, work and checks, and wait. Ctrl-C and the
 // shutdown in `finally` stop every process group.
 import { mkdirSync } from 'node:fs'
-import { basename } from 'node:path'
+import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import type { Event, NodeSpec } from '../contracts/index.ts'
-import { budgetRefusal, childrenOf, completedText, fold, isFinal, openLog } from '../run/index.ts'
-import { askApprovals } from './checks.ts'
+import type { CreateLeadRunner, Event, HarnessName, NodeSpec, WorkerAdapter } from '../contracts/index.ts'
+import type { Unavailable } from '../definitions/index.ts'
+import { budgetRefusal, childrenOf, completedText, fold, isFinal, openLog, overBudget } from '../run/index.ts'
+import { askApprovals, createChecks } from './checks.ts'
 import { readCommands, unreadUrgent } from './commands.ts'
-import { createContext } from './context.ts'
-import type { SupervisorOptions } from './context.ts'
 import { createLeads } from './leads.ts'
 import { enqueue, mergeNext } from './merge.ts'
 import { closeOpenTurns, recover } from './recover.ts'
+import { createResults } from './results.ts'
 import { createSplitter } from './split.ts'
+import { agentOf, createTurns } from './turns.ts'
 import { runWork } from './work.ts'
+
+export interface SupervisorOptions {
+  workspace: string
+  runDir: string
+  getAdapter: (name: HarnessName) => WorkerAdapter
+  /** Runs lead nodes. A run with lead nodes and no lead runner fails them. */
+  createLeadRunner?: CreateLeadRunner
+  onEvent?: (event: Event) => void
+  /** How long a turn may keep running after its end-of-turn marker before its group is stopped,
+   * and how long a stopped group gets between SIGTERM and SIGKILL. */
+  graceMs?: number
+  /** How long a turn's output may stop growing before `turn.stalled` warns about it; default STALL_MS. */
+  stallMs?: number
+  /** `sous resume`: take over a stopped supervisor's lock and recover its unfinished turns and lead deliveries. */
+  resume?: boolean
+  /** What was missing when the run started or resumed (`checkAgents`); default: nothing. */
+  unavailable?: Unavailable
+  /** `sous resume --max-cost`: the run's budget from here on, recorded in `run.resumed`. */
+  maxCost?: number
+}
+
+/** A turn whose output has not grown for this long is reported once with `turn.stalled`; it keeps running. */
+const STALL_MS = 10 * 60_000
 
 /** `budget`: the run stopped at its cost budget (`budget.reached`), not over; `interrupted`: stopped otherwise. */
 export type SupervisorOutcome = 'completed' | 'failed' | 'interrupted' | 'budget'
@@ -45,15 +69,62 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
     }
     log.append({ type: 'run.resumed', ...(opts.maxCost !== undefined ? { maxCost: opts.maxCost } : {}) })
   }
-  const ctx = createContext(opts, log)
-  mkdirSync(ctx.commandsDir, { recursive: true })
-  const { current, fail, nodeNow, agentOf, stop, checkBudget, checks, results } = ctx
-  const { turns } = ctx
+  const { workspace, runDir, getAdapter } = opts
+  const unavailable = opts.unavailable ?? { commands: [], leadProviders: [] }
+  const graceMs = opts.graceMs ?? 5000
+  // Where `sous answer`, `sous approve`, `sous cancel` and workers' messages arrive.
+  const commandsDir = join(runDir, 'commands')
+  mkdirSync(commandsDir, { recursive: true })
+  const current = () => fold(log.events)
+  const nodeNow = (id: string) => current().nodes.get(id)!
+  const fail = (node: string, reason: string) => void log.append({ type: 'node.failed', node, reason })
+
+  // Aborted once the run stops (Ctrl-C, the budget, or the shutdown in `finally`); every part reads it after each await.
+  const controller = new AbortController()
+  const { signal } = controller
+  const results = createResults(workspace, runDir, basename(runDir), fold(log.events).mode === 'folder', log)
+  const checks = createChecks(log, graceMs, signal)
+  const turns = createTurns(log, getAdapter, runDir, graceMs, opts.stallMs ?? STALL_MS, signal)
+  // Set when the cost reported reached the run's budget: the run stopped as on a supervisor stop.
+  let budgetStop = false
+  /** Stop the run: abort the signal, stop every process group and record each running turn as interrupted with `reason`. */
+  const stop = (reason = 'supervisor stopped') => {
+    if (signal.aborted) return
+    controller.abort()
+    // Every group is stopped whatever the log does: it may be what failed (a full disk, a throwing onEvent), and then
+    // the interruptions go unrecorded.
+    let recording = true
+    for (const pid of checks.groups.live.keys()) void checks.groups.terminate(pid)
+    for (const [pid, g] of turns.live) {
+      void turns.terminate(pid)
+      if (!recording) continue
+      try {
+        log.append({ type: 'turn.interrupted', node: g.node, turn: g.turn, reason, signal: 'SIGTERM' })
+      } catch {
+        recording = false
+      }
+    }
+  }
+  /** Once the cost the run's turns reported reaches its budget: record `budget.reached` and stop, so no new turn starts
+   * and the running ones are stopped as on Ctrl-C (their sessions resume). Called whenever a turn's cost is recorded (a
+   * worker's `turn.ended`, a lead's `lead.turn`), on `sous resume` and on every pass of the main loop. A cost is known
+   * only when a turn ends, so the turns in flight may spend past the budget; turns that report no cost are not counted. */
+  const checkBudget = () => {
+    if (signal.aborted) return
+    const state = current()
+    if (!overBudget(state)) return
+    log.append({ type: 'budget.reached', spentUsd: state.spent.costUsd, maxCostUsd: state.maxCost! })
+    budgetStop = true
+    stop('the run reached its cost budget')
+  }
+
+  // Wakes the main loop from its wait; the main loop replaces it before each wait.
+  let wakeUp = () => {}
   const terminations = () => [...turns.terminations.values(), ...checks.groups.terminations.values()]
 
   /** Ctrl-C (or SIGTERM) stops the run; a second one while it stops kills every group still being stopped. */
   const onSignal = () => {
-    if (!ctx.stopping) return stop()
+    if (!signal.aborted) return stop()
     const groups = [turns.live, turns.terminations, checks.groups.live, checks.groups.terminations]
     for (const pid of new Set(groups.flatMap((g) => [...g.keys()]))) {
       try {
@@ -62,17 +133,17 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
     }
   }
 
-  const mergeDeps = { log, signal: ctx.signal, unavailable: ctx.unavailable, runDir: opts.runDir, results, turns, checks }
+  const mergeDeps = { log, signal, unavailable, runDir, results, turns, checks }
   /** A work node: its turns in its place, then, once its done is accepted, the merge queue. */
   const work = async (spec: NodeSpec) => {
     const place = results.placeFor(spec.id)
-    const summary = await runWork({ log, commandsDir: ctx.commandsDir, signal: ctx.signal, unavailable: ctx.unavailable, turns, checks }, spec, place)
-    if (typeof summary === 'string' && !ctx.stopping && !isFinal(nodeNow(spec.id))) enqueue(log, spec.id, place, summary)
+    const summary = await runWork({ log, commandsDir, signal, unavailable, turns, checks }, spec, place)
+    if (typeof summary === 'string' && !signal.aborted && !isFinal(nodeNow(spec.id))) enqueue(log, spec.id, place, summary)
   }
 
-  const leads = createLeads(ctx, opts.createLeadRunner)
-  const { runner } = leads
-  const splitter = createSplitter(ctx)
+  const leadsDeps = { log, signal, workspace, runDir, unavailable, results, turns }
+  const leads = createLeads(leadsDeps, () => wakeUp(), opts.createLeadRunner)
+  const splitter = createSplitter(leadsDeps)
 
   // ---- Main loop ------------------------------------------------------------------------------
 
@@ -100,16 +171,16 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
     afterAppend = (event) => {
       if (event.type === 'turn.ended' || event.type === 'lead.turn') checkBudget()
     }
-    if (opts.resume && !ctx.stopping) await recover(log, ctx.unavailable, results, leads)
+    if (opts.resume && !signal.aborted) await recover(log, unavailable, results, leads)
     for (;;) {
       const before = log.events.length
       const changed = () => log.events.length !== before
-      if (!ctx.stopping) readCommands(log, ctx.commandsDir)
+      if (!signal.aborted) readCommands(log, commandsDir)
       const state = current()
       if (state.status !== 'running') return state.status
       checkBudget()
-      if (ctx.stopping) {
-        if (!tasks().length) return ctx.budgetStop ? 'budget' : 'interrupted'
+      if (signal.aborted) {
+        if (!tasks().length) return budgetStop ? 'budget' : 'interrupted'
         await Promise.race(tasks())
         continue
       }
@@ -163,10 +234,10 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
       for (const n of nodes) {
         const id = n.spec.id
         if (n.spec.kind !== 'lead' || isFinal(n) || !n.delivered.length || n.idle || leadTurns.has(id)) continue
-        const agent = agentOf(state, n)
+        const agent = agentOf(state, n, unavailable)
         if (typeof agent === 'string' || agent.runs === 'lead') continue
         leadTurns.set(id, leads.driveLead(id)
-          .catch((err) => { if (!ctx.stopping && !isFinal(nodeNow(id))) leads.abandon(current(), id, `supervisor error: ${(err as Error).message}`) })
+          .catch((err) => { if (!signal.aborted && !isFinal(nodeNow(id))) leads.abandon(current(), id, `supervisor error: ${(err as Error).message}`) })
           .finally(() => leadTurns.delete(id)))
       }
       askApprovals(log, nodes)
@@ -194,8 +265,8 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
           break
         }
         const spec = n.spec
-        const done = (spec.kind === 'check' ? checks.runNode(spec, () => results.checkPlace(spec.id)) : work(spec))
-          .catch((err) => { if (!ctx.stopping) fail(spec.id, `supervisor error: ${(err as Error).message}`) })
+        const done = (spec.kind === 'check' ? checks.runNode(spec, () => results.resultsPlace(spec.id)) : work(spec))
+          .catch((err) => { if (!signal.aborted) fail(spec.id, `supervisor error: ${(err as Error).message}`) })
           .finally(() => {
             inFlight.delete(spec.id)
             release()
@@ -208,7 +279,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
         log.append({ type: 'run.failed', reason: 'no node can start' })
         continue
       }
-      const woken = new Promise<void>((resolve) => (ctx.wakeUp = resolve))
+      const woken = new Promise<void>((resolve) => (wakeUp = resolve))
       await Promise.race([...tasks(), woken, sleep(POLL_MS)])
     }
   } catch (err) {
@@ -233,8 +304,8 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
     })
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)
-    ctx.closed = true // the run is over: later tool calls and turns of a closing runner are not recorded
-    await attempt(() => runner?.close())
+    // The run is over: later tool calls and turns of a closing runner are not recorded.
+    await attempt(() => leads.close())
     await attempt(() => log.close())
     if (failed === undefined && errors.length) throw errors[0]
   }
