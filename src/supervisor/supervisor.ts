@@ -13,7 +13,7 @@ import { createContext } from './context.ts'
 import type { SupervisorOptions } from './context.ts'
 import { createLeads } from './leads.ts'
 import { enqueue, mergeNext } from './merge.ts'
-import { recover } from './recover.ts'
+import { closeOpenTurns, recover } from './recover.ts'
 import { createSplitter } from './split.ts'
 import { runWork } from './work.ts'
 
@@ -89,12 +89,18 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
   process.on('SIGTERM', onSignal)
   let failed: unknown
   try {
-    if (opts.resume) await recover(ctx, leads)
+    if (opts.resume) {
+      await closeOpenTurns(log, opts.getAdapter, turns)
+      // A turn that ended while the supervisor was down may have reached the budget: then nothing runs, the lead
+      // runner's unfinished work included, and the run stops again.
+      checkBudget()
+    }
     // A turn's cost is recorded with its end (a worker's turn.ended, a lead's lead.turn), and the budget is checked
     // then, before anything else runs: no turn starts past it.
     afterAppend = (event) => {
       if (event.type === 'turn.ended' || event.type === 'lead.turn') checkBudget()
     }
+    if (opts.resume && !ctx.stopping) await recover(log, ctx.unavailable, results, leads)
     for (;;) {
       const before = log.events.length
       const changed = () => log.events.length !== before
