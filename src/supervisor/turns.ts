@@ -31,7 +31,6 @@ export const MAX_RECOVERIES = 3
 
 export const exitedText = (turn: number, e: Exited) => `turn ${turn} exited ${e.code} with no output; ${e.stderr}`
 
-
 /** The agent of a node, or why it has none: a work node keeps the agent of its earlier turns. */
 export const agentOf = (state: RunState, node: NodeState, unavailable: Unavailable): Agent | string => {
   try {
