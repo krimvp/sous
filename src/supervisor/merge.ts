@@ -10,7 +10,7 @@ import type { InboxMessage, NodeState, RunState } from '../run/index.ts'
 import { changedFiles, collect, hasChanges, head, merge, mergedOnto, mergeInProgress, resetTo, uncommitted, withConflictMarkers } from '../workspace/index.ts'
 import { SUPERVISOR } from './commands.ts'
 import type { Context } from './context.ts'
-import { check, exitedText, resumable, runTurn } from './turns.ts'
+import { exitedText, resumable, runTurn } from './turns.ts'
 
 /** Drop the node's merge from the integration branch and fail the node; its parent hears of it. */
 const mergeFailed = (ctx: Context, id: string, reason: string, onto?: string) => {
@@ -63,7 +63,7 @@ export const mergeNext = async (ctx: Context) => {
       commit = r.commit
     }
     if (spec.command) {
-      const c = await check(ctx, spec.id, spec.command, path)
+      const c = await ctx.checks.run(spec.id, spec.command, path)
       if (ctx.stopping) return
       // Cancelled meanwhile: its merge leaves the integration branch, as when the integrator works on it.
       if (isFinal(nodeNow(spec.id))) return resetTo(path, onto)
@@ -158,7 +158,7 @@ const integrate = async (ctx: Context, spec: NodeSpec, onto: string) => {
     const marked = why ? [] : withConflictMarkers(path, conflict!.files)
     if (marked.length) why = `conflict markers remain in ${marked.join(', ')}`
     if (!why && spec.command) {
-      const c = await check(ctx, id, spec.command, path)
+      const c = await ctx.checks.run(id, spec.command, path)
       if (ctx.stopping) return
       resetTo(path, head(path)) // what the check left behind is not part of the merge
       if (c.exitCode !== 0) why = `its check still fails (exit code ${c.exitCode}):\n${c.output.trimEnd()}`

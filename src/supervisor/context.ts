@@ -2,16 +2,18 @@
 // the state folded from it, completing and failing nodes, the stopping/closed flags, stopping the run (on Ctrl-C, or once
 // the run's reported cost reaches its budget), the main loop's wake-up, the live process groups, and where the results
 // gather (the integration worktree, or the output folder and node folders).
-import { mkdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import type { CreateLeadRunner, Event, HarnessName, WorkerAdapter } from '../contracts/index.ts'
 import { agentFor } from '../definitions/index.ts'
 import type { Agent, Unavailable } from '../definitions/index.ts'
 import { fold, overBudget } from '../run/index.ts'
 import type { EventLog, NodeState, RunState } from '../run/index.ts'
-import { createIntegration, currentBranch, ensureRepo } from '../workspace/index.ts'
+import { createChecks } from './checks.ts'
+import type { Checks } from './checks.ts'
 import { createProcesses } from './processes.ts'
 import type { Processes } from './processes.ts'
+import { createResults } from './results.ts'
+import type { Results } from './results.ts'
 
 export interface SupervisorOptions {
   workspace: string
@@ -49,8 +51,10 @@ export interface Context {
   readonly commandsDir: string
   /** Folder mode: no git; the results gather in the output folder. */
   readonly folder: boolean
-  /** Set once the run stops (Ctrl-C, or the shutdown in `finally`); read it at every await point. */
-  stopping: boolean
+  /** Aborted once the run stops (Ctrl-C, or the shutdown in `finally`). */
+  readonly signal: AbortSignal
+  /** Set once the run stops; read it at every await point. */
+  readonly stopping: boolean
   /** Set once the run is over: later tool calls and turns of a closing runner are not recorded. */
   closed: boolean
   /** Set when the cost reported reached the run's budget (`checkBudget`): the run stopped as on a supervisor stop. */
@@ -64,8 +68,10 @@ export interface Context {
   readonly checkBudget: () => void
   /** Wakes the main loop from its wait; the main loop replaces it before each wait. */
   wakeUp: () => void
-  /** The live process groups of turns and checks. */
+  /** The live process groups of turns. */
   readonly processes: Processes
+  readonly checks: Checks
+  readonly results: Results
   readonly current: () => RunState
   readonly nodeNow: (id: string) => NodeState
   readonly agentOf: (state: RunState, node: NodeState) => Agent | string
@@ -83,11 +89,7 @@ export function createContext(opts: SupervisorOptions, log: EventLog): Context {
   const graceMs = opts.graceMs ?? 5000
   const stallMs = opts.stallMs ?? STALL_MS
   const commandsDir = join(runDir, 'commands')
-  // Folder mode (no git): each work node writes in its own folder, collected into the output folder when it is done;
-  // work and check nodes run in folders of their own with the links workspace/ and results/.
   const folder = fold(log.events).mode === 'folder'
-  const output = join(runDir, 'output')
-  const nodeFolder = (id: string) => join(runDir, 'work', id)
   const current = () => fold(log.events)
   const nodeNow = (id: string) => current().nodes.get(id)!
   /** The agent of a node, or why it has none: a work node keeps the agent of its earlier turns. */
@@ -102,36 +104,22 @@ export function createContext(opts: SupervisorOptions, log: EventLog): Context {
   const complete = (node: string, summary: string) => void log.append({ type: 'node.completed', node, summary })
   const fail = (node: string, reason: string) => void log.append({ type: 'node.failed', node, reason })
 
-  let integration: { branch: string; path: string } | undefined
-  /** The run's integration worktree, created (or found again) before the first work or check node runs. */
-  const integrationTree = () => {
-    if (integration) return integration
-    ensureRepo(workspace)
-    const tree = createIntegration(workspace, runId, runDir)
-    // Merges land on what it has checked out: on another branch, the run's branch would silently never advance.
-    const on = currentBranch(tree.path)
-    if (on !== tree.branch) throw new Error(`integration worktree ${tree.path} is on ${on ? `branch ${on}` : 'a detached HEAD'}, not ${tree.branch}`)
-    if (tree.base) log.append({ type: 'integration.created', branch: tree.branch, path: tree.path, base: tree.base })
-    return (integration = tree)
-  }
-  /** Where the results gather and check nodes run: the integration worktree (git mode) or the output folder (folder
-   * mode), created (or found again) before the first work or check node runs. */
-  const resultsDir = (): string => {
-    if (!folder) return integrationTree().path
-    mkdirSync(output, { recursive: true })
-    return output
-  }
+  const results = createResults(workspace, runDir, runId, folder, log)
+  const controller = new AbortController()
+  const { signal } = controller
+  const checks = createChecks(log, graceMs, signal)
 
   const processes = createProcesses(graceMs)
   const stop = (reason = 'supervisor stopped') => {
-    if (ctx.stopping) return
-    ctx.stopping = true
+    if (signal.aborted) return
+    controller.abort()
     // Every group is stopped whatever the log does: it may be what failed (a full disk, a throwing onEvent), and then
     // the interruptions go unrecorded.
     let recording = true
-    for (const [pid, g] of processes.groups) {
+    for (const pid of checks.groups.live.keys()) void checks.groups.terminate(pid)
+    for (const [pid, g] of processes.live) {
       void processes.terminate(pid)
-      if (g.turn === undefined || !recording) continue
+      if (!recording) continue
       try {
         log.append({ type: 'turn.interrupted', node: g.node, turn: g.turn, reason, signal: 'SIGTERM' })
       } catch {
@@ -149,14 +137,17 @@ export function createContext(opts: SupervisorOptions, log: EventLog): Context {
   }
 
   const ctx: Context = {
-    workspace, runDir, runId, getAdapter, unavailable, graceMs, stallMs, log, commandsDir, folder,
-    stopping: false,
+    workspace, runDir, runId, getAdapter, unavailable, graceMs, stallMs, log, commandsDir, folder, signal,
+    get stopping() {
+      return signal.aborted
+    },
     closed: false,
     budgetStop: false,
     stop, checkBudget,
     wakeUp: () => {},
-    processes,
-    current, nodeNow, agentOf, complete, fail, nodeFolder, integrationTree, resultsDir,
+    processes, checks, results,
+    current, nodeNow, agentOf, complete, fail,
+    nodeFolder: results.nodeFolder, integrationTree: results.integrationTree, resultsDir: results.resultsDir,
   }
   return ctx
 }

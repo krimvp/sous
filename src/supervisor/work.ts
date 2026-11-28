@@ -1,5 +1,5 @@
 // The life of a work node (runWork): its turns in its own worktree or folder, messages, result reminders, recoveries,
-// its acceptance check with fix rounds, and queueing it for merging. The life of a check node (runCheckNode).
+// its acceptance check with fix rounds, and queueing it for merging.
 import { MAX_SENDS, MAX_WAIT_SECONDS, sendTargets } from '../commands/index.ts'
 import type { NodeSpec, TurnResult } from '../contracts/index.ts'
 import { composeBrief, fixPrompt, inboxPrompt, recoveryPrompt, resultReminder } from '../prompts/index.ts'
@@ -9,7 +9,7 @@ import { commitAll, createNodeWorktree, currentBranch, head, linkedFolder } from
 import { readCommands } from './commands.ts'
 import type { Context } from './context.ts'
 import { notesFor } from './policy.ts'
-import { ask, check, exitedText, MAX_RECOVERIES, resumable, runTurn } from './turns.ts'
+import { ask, exitedText, MAX_RECOVERIES, resumable, runTurn } from './turns.ts'
 import type { Exited } from './turns.ts'
 
 const MAX_FIX_ROUNDS = 2
@@ -88,7 +88,7 @@ export const runWork = async (ctx: Context, spec: NodeSpec) => {
     }
     if (t.result.status !== 'done') return // waits for a message to resume it
     if (spec.command) {
-      const c = t.check ?? await check(ctx, spec.id, spec.command, cwd)
+      const c = t.check ?? await ctx.checks.run(spec.id, spec.command, cwd)
       if (ctx.stopping || isFinal(nodeNow(spec.id))) return
       // Messages that arrived during the check come first (an urgent one stopped the check); no fix round is spent.
       inbox = nodeNow(spec.id).inbox
@@ -114,15 +114,4 @@ export const runWork = async (ctx: Context, spec: NodeSpec) => {
     commitAll(cwd, `${spec.id}: ${t.result.summary}`)
     return void log.append({ type: 'merge.queued', node: spec.id, branch })
   }
-}
-
-export const runCheckNode = async (ctx: Context, spec: NodeSpec) => {
-  const { workspace, folder, nodeNow, complete, fail, nodeFolder, resultsDir } = ctx
-  // After a restart, a check whose outcome was recorded settles from it (a check node runs its command once).
-  // Folder mode: a check runs in its own folder, where workspace/ and results/ are links, as they are for workers.
-  const cwd = () => (folder ? linkedFolder(nodeFolder(spec.id), workspace, resultsDir()) : resultsDir())
-  const c = nodeNow(spec.id).checks.at(-1) ?? await check(ctx, spec.id, spec.command!, cwd())
-  if (ctx.stopping || isFinal(nodeNow(spec.id))) return
-  if (c.exitCode === 0) complete(spec.id, 'check passed')
-  else fail(spec.id, `check exited ${c.exitCode}`)
 }

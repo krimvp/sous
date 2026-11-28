@@ -5,9 +5,9 @@
 import { mkdirSync } from 'node:fs'
 import { basename } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { PERSON } from '../contracts/index.ts'
 import type { NodeSpec } from '../contracts/index.ts'
 import { budgetRefusal, childrenOf, completedText, fold, isFinal, openLog } from '../run/index.ts'
+import { askApprovals } from './checks.ts'
 import { readCommands, unreadUrgent } from './commands.ts'
 import { createContext } from './context.ts'
 import type { SupervisorOptions } from './context.ts'
@@ -15,7 +15,7 @@ import { createLeads } from './leads.ts'
 import { mergeNext } from './merge.ts'
 import { recover } from './recover.ts'
 import { createSplitter } from './split.ts'
-import { runCheckNode, runWork } from './work.ts'
+import { runWork } from './work.ts'
 
 /** `budget`: the run stopped at its cost budget (`budget.reached`), not over; `interrupted`: stopped otherwise. */
 export type SupervisorOutcome = 'completed' | 'failed' | 'interrupted' | 'budget'
@@ -43,13 +43,15 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
   }
   const ctx = createContext(opts, log)
   mkdirSync(ctx.commandsDir, { recursive: true })
-  const { current, fail, resultsDir, nodeNow, agentOf, stop, checkBudget } = ctx
-  const { groups, interruptedChecks, terminations, terminate } = ctx.processes
+  const { current, fail, nodeNow, agentOf, stop, checkBudget, checks, results } = ctx
+  const { live: turnGroups, terminate } = ctx.processes
+  const terminations = () => [...ctx.processes.terminations.values(), ...checks.groups.terminations.values()]
 
   /** Ctrl-C (or SIGTERM) stops the run; a second one while it stops kills every group still being stopped. */
   const onSignal = () => {
     if (!ctx.stopping) return stop()
-    for (const pid of new Set([...groups.keys(), ...terminations.keys()])) {
+    const groups = [ctx.processes.live, ctx.processes.terminations, checks.groups.live, checks.groups.terminations]
+    for (const pid of new Set(groups.flatMap((g) => [...g.keys()]))) {
       try {
         process.kill(-pid, 'SIGKILL')
       } catch {} // gone already, or not ours any more
@@ -91,22 +93,22 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
       const nodes = [...state.nodes.values()]
 
       // Stop the work of finished (cancelled or abandoned) nodes; interrupt workers that have an urgent message.
-      for (const [pid, g] of groups) {
+      for (const [pid, g] of checks.groups.live) {
+        const n = state.nodes.get(g.node)!
+        const urgent = unreadUrgent(n)
+        if (isFinal(n)) void checks.groups.terminate(pid)
+        else if (urgent) checks.interrupt(pid, `message from ${urgent.from}`)
+      }
+      for (const [pid, g] of turnGroups) {
         const n = state.nodes.get(g.node)!
         const urgent = unreadUrgent(n)
         const serving = splitter.splitFor.get(g.node)
         const orphaned = serving !== undefined && isFinal(state.nodes.get(serving)) ? serving : undefined
         if (!isFinal(n) && !urgent && !orphaned) continue
-        if (g.turn === undefined && !isFinal(n)) {
-          // The worker's acceptance check: stop it, and the worker resumes with the message.
-          if (!interruptedChecks.has(pid)) interruptedChecks.set(pid, `message from ${urgent!.from}`)
-          void terminate(pid)
-          continue
-        }
         const t = n.turns.find((t) => t.number === g.turn)
         if (t && !t.interrupted && !t.ended) {
           const reason = isFinal(n) ? n.reason ?? 'node finished' : orphaned ? `${orphaned} finished before its split` : `message from ${urgent!.from}`
-          log.append({ type: 'turn.interrupted', node: g.node, turn: g.turn!, reason, signal: 'SIGTERM' })
+          log.append({ type: 'turn.interrupted', node: g.node, turn: g.turn, reason, signal: 'SIGTERM' })
         }
         if (isFinal(n) || (t && !t.interrupted)) void terminate(pid)
       }
@@ -144,16 +146,14 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
           .catch((err) => { if (!ctx.stopping && !isFinal(nodeNow(id))) leads.abandon(current(), id, `supervisor error: ${(err as Error).message}`) })
           .finally(() => leadTurns.delete(id)))
       }
-      // A ready gate asks the person for approval and waits for `sous approve` or `sous cancel`.
-      for (const n of nodes) {
-        if (n.spec.kind === 'gate' && n.status === 'ready') log.append({ type: 'message', from: n.spec.id, to: PERSON, body: n.spec.brief ?? '', mode: 'queue' })
-      }
+      askApprovals(log, nodes)
       if (changed()) continue
 
-      const checking = () => [...inFlight.values()].some((f) => f.spec.kind === 'check')
-      if (!merging && !checking() && nodes.some((n) => n.status === 'merging')) {
-        merging = mergeNext(ctx).finally(() => (merging = undefined))
-      }
+      const hold = nodes.some((n) => n.status === 'merging') ? results.holdForMerge() : undefined
+      if (hold) merging = mergeNext(ctx).finally(() => {
+        merging = undefined
+        hold()
+      })
       for (const agent of new Set(nodes.flatMap((n) => (n.split?.status === 'requested' ? [n.split.agent] : [])))) {
         if (!splitting.has(agent)) splitting.set(agent, splitter.splitNext(agent).finally(() => splitting.delete(agent)))
       }
@@ -161,18 +161,22 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
         if (n.spec.kind === 'lead' || n.spec.kind === 'gate' || n.spec.standing || inFlight.has(n.spec.id) || inFlight.size >= MAX_CONCURRENT) continue
         // `running` with nothing in flight: the node was running when the last supervisor stopped.
         if (n.status !== 'ready' && n.status !== 'running' && !(n.status === 'waiting' && n.inbox.length)) continue
-        // A check runs in the results, so not while a merge changes them.
-        if (n.spec.kind === 'check' && merging) continue
+        const release = n.spec.kind === 'check' ? results.holdForCheck() : () => {}
+        if (!release) continue
         try {
-          resultsDir()
+          results.resultsDir()
         } catch (err) {
+          release()
           log.append({ type: 'run.failed', reason: (err as Error).message })
           break
         }
         const spec = n.spec
-        const done = (spec.kind === 'check' ? runCheckNode(ctx, spec) : runWork(ctx, spec))
+        const done = (spec.kind === 'check' ? checks.runNode(spec, () => results.checkPlace(spec.id)) : runWork(ctx, spec))
           .catch((err) => { if (!ctx.stopping) fail(spec.id, `supervisor error: ${(err as Error).message}`) })
-          .finally(() => inFlight.delete(spec.id))
+          .finally(() => {
+            inFlight.delete(spec.id)
+            release()
+          })
         inFlight.set(spec.id, { spec, done })
       }
       if (changed()) continue
@@ -202,7 +206,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
     await attempt(stop)
     await attempt(async () => {
       while (tasks().length) await Promise.allSettled(tasks())
-      await Promise.allSettled(terminations.values())
+      await Promise.allSettled(terminations())
     })
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)

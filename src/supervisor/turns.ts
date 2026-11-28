@@ -1,6 +1,6 @@
 // One worker turn (runTurn), or one turn of a lead on a CLI harness: start or resume its harness, record its start,
-// session, stall and end, and stop its group once it is done. A check (check): run a command and record its end. A worker's question (ask). The Exited record of a
-// turn that exited on its own without its end-of-turn marker.
+// session, stall and end, and stop its group once it is done. A worker's question (ask). The Exited record of a turn
+// that exited on its own without its end-of-turn marker.
 import { mkdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { PERSON } from '../contracts/index.ts'
@@ -46,16 +46,10 @@ export const resumable = (ctx: Context, turns: TurnState[]): { sessionId?: strin
 
 export const exitedText = (turn: number, e: Exited) => `turn ${turn} exited ${e.code} with no output; ${e.stderr}`
 
-export const check = async (ctx: Context, node: string, command: string, cwd: string) => {
-  const r = await ctx.processes.runCommand(node, command, cwd)
-  if (!ctx.stopping) ctx.log.append({ type: 'check.ended', node, command, ...r })
-  return r
-}
-
 /** `lead`: the turn is a lead's (a lead on a CLI harness), read only and ending with a lead result. */
 export const runTurn = async (ctx: Context, spec: NodeSpec, agent: Agent, turn: number, prompt: string, cwd: string, sessionId?: string, recovery = false, lead?: LeadTurnSpec) => {
   const { getAdapter, runDir, log, graceMs, stallMs, nodeNow } = ctx
-  const { groups, terminate } = ctx.processes
+  const { live: groups, terminate } = ctx.processes
   const adapter = getAdapter(agent.runs as HarnessName)
   if (lead && !adapter.lead) throw new Error(`${adapter.name} has no lead mode`)
   const dir = join(runDir, 'nodes', spec.id)
