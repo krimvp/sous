@@ -1,7 +1,7 @@
-// runSupervisor: open the log, build the parts of the supervisor, recover on `sous resume`, then the main loop, which is the run's
-// scheduling policy: read commands, stop at the budget, stop what must stop, fail what is blocked, end the run, route
-// leads and gates, start the turns of leads on a CLI harness, merges, splits, work and checks, and wait. Ctrl-C and the
-// shutdown in `finally` stop every process group.
+// runSupervisor: open the log, build the supervisor's parts and hand each what it uses, recover on `sous resume`, then
+// the main loop, which is the run's scheduling policy: read commands, stop at the budget, stop what must stop, fail
+// what is blocked, end the run, route leads and gates, start the turns of leads on a CLI harness, merges, splits, work
+// and checks, and wait. Ctrl-C and the shutdown in `finally` stop every process group.
 import { mkdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -161,7 +161,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
   let failed: unknown
   try {
     if (opts.resume) {
-      await closeOpenTurns(log, opts.getAdapter, turns)
+      await closeOpenTurns(log, getAdapter, turns)
       // A turn that ended while the supervisor was down may have reached the budget: then nothing runs, the lead
       // runner's unfinished work included, and the run stops again.
       checkBudget()
