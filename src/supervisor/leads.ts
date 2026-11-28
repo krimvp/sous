@@ -14,7 +14,7 @@ import { linkedFolder, listFiles, readText } from '../workspace/index.ts'
 import type { Root } from '../workspace/index.ts'
 import type { Context } from './context.ts'
 import { accepted, depthOf, notesFor, refusal } from './policy.ts'
-import { exitedText, MAX_RECOVERIES, resumable, runTurn } from './turns.ts'
+import { exitedText, MAX_RECOVERIES } from './turns.ts'
 
 const MAX_REMINDERS = 2
 
@@ -237,12 +237,12 @@ export function createLeads(ctx: Context, createLeadRunner: CreateLeadRunner | u
         return abandon(state, id, `a supervisor stop cut its turn short after ${MAX_RECOVERIES} recoveries`)
       }
       const { results, skipped } = callResults(state, id)
-      const { sessionId } = resumable(ctx, lead.turns)
+      const { sessionId } = ctx.turns.resumable(lead.turns)
       const prompt = leadTurnPrompt(pending.map((d) => d.text), results, skipped, sessionId ? cut : undefined, applied?.number)
       const out = resultsDir()
       const cwd = folder ? linkedFolder(nodeFolder(id), workspace, out) : out
       const number = lead.turns.length + 1
-      const t = await runTurn(ctx, lead.spec, agent, number, prompt, cwd, sessionId, recovery,
+      const t = await ctx.turns.run(lead.spec, agent, number, prompt, cwd, sessionId, recovery,
         { system: HARNESS_LEAD_ROLE, ...(folder ? { readable: [workspace, out] } : {}) })
       if (ctx.stopping || isFinal(nodeNow(id))) return
       if (t.exited?.quiet) return abandon(current(), id, exitedText(number, t.exited))

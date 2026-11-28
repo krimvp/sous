@@ -13,7 +13,7 @@ import { createNodeWorktree, head, linkedFolder, resetTo } from '../workspace/in
 import { SUPERVISOR } from './commands.ts'
 import type { Context } from './context.ts'
 import { depthOf, notesFor, refusal } from './policy.ts'
-import { exitedText, resumable, runTurn } from './turns.ts'
+import { exitedText } from './turns.ts'
 
 /** The parts in a proposal file, or why there are none. */
 function readProposal(file: string): ChildSpec[] | string {
@@ -107,7 +107,7 @@ export function createSplitter(ctx: Context) {
         const runs = agentOf(state, sp)
         if (typeof runs === 'string') return failed(runs)
         // Without an established session the splitter starts again from its role, with every message of this split.
-        const { sessionId } = resumable(ctx, sp.turns)
+        const { sessionId } = ctx.turns.resumable(sp.turns)
         // A turn cut short may have stopped before the splitter read its prompt: a recovery turn repeats this split's
         // messages, and so does a first prompt whose request a cut-short turn already took from the inbox.
         const inbox = !sessionId || recorded || !sp.inbox.length ? ours() : sp.inbox
@@ -116,7 +116,7 @@ export function createSplitter(ctx: Context) {
         splitFor.set(node, id)
         let t
         try {
-          t = await runTurn(ctx, sp.spec, runs, sp.turns.length + 1, prompt, cwd, sessionId, !!recorded)
+          t = await ctx.turns.run(sp.spec, runs, sp.turns.length + 1, prompt, cwd, sessionId, !!recorded)
         } finally {
           splitFor.delete(node)
         }

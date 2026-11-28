@@ -10,7 +10,7 @@ import type { EventLog, InboxMessage, NodeState, RunState } from '../run/index.t
 import { changedFiles, collect, commitAll, currentBranch, hasChanges, head, merge, mergedOnto, mergeInProgress, resetTo, uncommitted, withConflictMarkers } from '../workspace/index.ts'
 import { SUPERVISOR } from './commands.ts'
 import type { Context } from './context.ts'
-import { exitedText, resumable, runTurn } from './turns.ts'
+import { exitedText } from './turns.ts'
 import type { Place } from './work.ts'
 
 /** Queue a done work node, worked in `place`, for merging. Git mode: the worker must have left its worktree on its
@@ -148,12 +148,12 @@ const integrate = async (ctx: Context, spec: NodeSpec, onto: string) => {
       if (typeof agent === 'string') return mergeFailed(ctx, id, agent, onto)
       // Without an established session the integrator starts again from its role. Either way this merge's requests that
       // a turn took without output come again: its session never saw them.
-      const { sessionId, unseen } = resumable(ctx, ig.turns)
+      const { sessionId, unseen } = ctx.turns.resumable(ig.turns)
       const given = [...unseen.filter((m) => m.seq > since), ...ig.inbox]
       const inbox: InboxMessage[] = given.length ? given : [{ seq: 0, from: SUPERVISOR, body: requestFor(ctx, state, id), mode: 'queue' }]
       const prompt = !sessionId ? integratorPrompt(state.goal, ig.spec, path, branch, inbox, agent.instructions)
         : recorded ? recoveryPrompt(given) : inboxPrompt(given)
-      const t = await runTurn(ctx, ig.spec, agent, ig.turns.length + 1, prompt, path, sessionId, !!recorded)
+      const t = await ctx.turns.run(ig.spec, agent, ig.turns.length + 1, prompt, path, sessionId, !!recorded)
       if (ctx.stopping) return
       // A node cancelled meanwhile is handled at the top of the loop.
       if (t.exited?.quiet && !isFinal(nodeNow(id))) return mergeFailed(ctx, id, `the integrator's ${exitedText(ig.turns.length + 1, t.exited)}`, onto)

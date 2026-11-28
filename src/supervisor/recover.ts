@@ -8,8 +8,7 @@ import type { TurnState } from '../run/index.ts'
 import { hasChanges, mergedOnto, resetTo } from '../workspace/index.ts'
 import type { Context } from './context.ts'
 import type { Leads } from './leads.ts'
-import { turnAlive } from './processes.ts'
-import { ask } from './turns.ts'
+import { ask, turnAlive } from './turns.ts'
 
 /** Close a turn the last supervisor left without `turn.ended`: record its result (a lead's turn: its lead result) if its
  * output has one; stop its group if it still runs. A node left without a result is then resumed by `runWork`, a lead on
@@ -30,7 +29,7 @@ const closeTurn = async (ctx: Context, spec: NodeSpec, t: TurnState) => {
   let parsed = read()
   if (turnAlive(t)) {
     if (!outcome(parsed).result && !outcome(parsed).lead) log.append({ type: 'turn.interrupted', node: spec.id, turn: t.number, reason: 'still running when the run was resumed', signal: 'SIGTERM' })
-    await ctx.processes.terminate(t.pid)
+    await ctx.turns.terminate(t.pid)
     parsed = read()
   }
   if (parsed?.sessionId && !t.sessionId) log.append({ type: 'turn.session', node: spec.id, turn: t.number, sessionId: parsed.sessionId })
@@ -67,7 +66,7 @@ export const recover = async (ctx: Context, leads: Leads) => {
     const last = n.turns.at(-1)
     if (isFinal(n) || n.spec.standing || !last?.result || last.result.status === 'done') continue
     const end = log.events.findLastIndex((e) => e.type === 'turn.ended' && e.node === n.spec.id && e.turn === last.number)
-    if (!log.events.slice(end).some((e) => e.type === 'message' && e.from === n.spec.id)) ask(ctx, n.spec, last.result)
+    if (!log.events.slice(end).some((e) => e.type === 'message' && e.from === n.spec.id)) ask(log, n.spec, last.result)
   }
   if (!runner) return
   await runner.resume()

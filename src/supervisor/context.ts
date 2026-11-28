@@ -4,16 +4,15 @@
 // gather (the integration worktree, or the output folder and node folders).
 import { basename, join } from 'node:path'
 import type { CreateLeadRunner, Event, HarnessName, WorkerAdapter } from '../contracts/index.ts'
-import { agentFor } from '../definitions/index.ts'
 import type { Agent, Unavailable } from '../definitions/index.ts'
 import { fold, overBudget } from '../run/index.ts'
 import type { EventLog, NodeState, RunState } from '../run/index.ts'
 import { createChecks } from './checks.ts'
 import type { Checks } from './checks.ts'
-import { createProcesses } from './processes.ts'
-import type { Processes } from './processes.ts'
 import { createResults } from './results.ts'
 import type { Results } from './results.ts'
+import { agentOf as agentFor, createTurns } from './turns.ts'
+import type { Turns } from './turns.ts'
 
 export interface SupervisorOptions {
   workspace: string
@@ -68,8 +67,7 @@ export interface Context {
   readonly checkBudget: () => void
   /** Wakes the main loop from its wait; the main loop replaces it before each wait. */
   wakeUp: () => void
-  /** The live process groups of turns. */
-  readonly processes: Processes
+  readonly turns: Turns
   readonly checks: Checks
   readonly results: Results
   readonly current: () => RunState
@@ -92,14 +90,7 @@ export function createContext(opts: SupervisorOptions, log: EventLog): Context {
   const folder = fold(log.events).mode === 'folder'
   const current = () => fold(log.events)
   const nodeNow = (id: string) => current().nodes.get(id)!
-  /** The agent of a node, or why it has none: a work node keeps the agent of its earlier turns. */
-  const agentOf = (state: RunState, node: NodeState): Agent | string => {
-    try {
-      return agentFor(state.agents, { ...node.spec, agent: node.spec.agent ?? node.turns.findLast((t) => t.agent)?.agent }, unavailable)
-    } catch (err) {
-      return (err as Error).message
-    }
-  }
+  const agentOf = (state: RunState, node: NodeState) => agentFor(state, node, unavailable)
 
   const complete = (node: string, summary: string) => void log.append({ type: 'node.completed', node, summary })
   const fail = (node: string, reason: string) => void log.append({ type: 'node.failed', node, reason })
@@ -109,7 +100,7 @@ export function createContext(opts: SupervisorOptions, log: EventLog): Context {
   const { signal } = controller
   const checks = createChecks(log, graceMs, signal)
 
-  const processes = createProcesses(graceMs)
+  const turns = createTurns(log, getAdapter, runDir, graceMs, stallMs, signal)
   const stop = (reason = 'supervisor stopped') => {
     if (signal.aborted) return
     controller.abort()
@@ -117,8 +108,8 @@ export function createContext(opts: SupervisorOptions, log: EventLog): Context {
     // the interruptions go unrecorded.
     let recording = true
     for (const pid of checks.groups.live.keys()) void checks.groups.terminate(pid)
-    for (const [pid, g] of processes.live) {
-      void processes.terminate(pid)
+    for (const [pid, g] of turns.live) {
+      void turns.terminate(pid)
       if (!recording) continue
       try {
         log.append({ type: 'turn.interrupted', node: g.node, turn: g.turn, reason, signal: 'SIGTERM' })
@@ -145,7 +136,7 @@ export function createContext(opts: SupervisorOptions, log: EventLog): Context {
     budgetStop: false,
     stop, checkBudget,
     wakeUp: () => {},
-    processes, checks, results,
+    turns, checks, results,
     current, nodeNow, agentOf, complete, fail,
     nodeFolder: results.nodeFolder, integrationTree: results.integrationTree, resultsDir: results.resultsDir,
   }

@@ -3,13 +3,14 @@
 import { MAX_SENDS, MAX_WAIT_SECONDS, sendTargets } from '../commands/index.ts'
 import type { NodeSpec, TurnResult } from '../contracts/index.ts'
 import { composeBrief, fixPrompt, inboxPrompt, recoveryPrompt, resultReminder } from '../prompts/index.ts'
-import { isFinal } from '../run/index.ts'
-import type { CheckState, InboxMessage } from '../run/index.ts'
+import type { Unavailable } from '../definitions/index.ts'
+import { fold, isFinal } from '../run/index.ts'
+import type { CheckState, EventLog, InboxMessage } from '../run/index.ts'
+import type { Checks } from './checks.ts'
 import { readCommands } from './commands.ts'
-import type { Context } from './context.ts'
 import { notesFor } from './policy.ts'
-import { ask, exitedText, MAX_RECOVERIES, resumable, runTurn } from './turns.ts'
-import type { Exited } from './turns.ts'
+import { agentOf, ask, exitedText, MAX_RECOVERIES } from './turns.ts'
+import type { Exited, Turns } from './turns.ts'
 
 const MAX_FIX_ROUNDS = 2
 
@@ -21,18 +22,31 @@ export interface Place {
   folders?: { workspace: string; output: string }
 }
 
+/** What a work node's life uses: the log, the command files its worker writes, whether the run is stopping, what is
+ * unavailable to run its agent, and the turns and checks that run its worker and its acceptance command. */
+export interface WorkDeps {
+  log: EventLog
+  commandsDir: string
+  signal: AbortSignal
+  unavailable: Unavailable
+  turns: Turns
+  checks: Checks
+}
+
 /** Turns of a work node in `place` until its `done` is accepted (returns its summary), it fails, or it waits for a message.
  * Messages that arrive meanwhile are delivered by resuming the session; a `done` counts only with an empty inbox.
  * A node still `running` after a restart continues from its last turn: a `done` is checked, and a turn
  * without a result is resumed with a recovery note. Every turn resumes the node's established session (`resumable`);
  * without one the node starts again from its brief, with every message it was given. */
-export const runWork = async (ctx: Context, spec: NodeSpec, place: Place) => {
-  const { log, commandsDir, current, nodeNow, agentOf, fail } = ctx
+export const runWork = async (deps: WorkDeps, spec: NodeSpec, place: Place) => {
+  const { log, commandsDir, signal, unavailable, turns, checks } = deps
   const { cwd, branch, folders } = place
-  const state = current()
+  const nodeNow = (id: string) => fold(log.events).nodes.get(id)!
+  const fail = (node: string, reason: string) => void log.append({ type: 'node.failed', node, reason })
+  const state = fold(log.events)
   const node = state.nodes.get(spec.id)!
   // A recorded result settles without the agent; only a new turn needs it to be available.
-  const agent = agentOf(state, node)
+  const agent = agentOf(state, node, unavailable)
   const instructions = typeof agent === 'string' ? undefined : agent.instructions
   const contacts = spec.standing ? undefined : { ...sendTargets(state, spec.id), max: MAX_SENDS, maxWait: MAX_WAIT_SECONDS }
   const brief = (messages: InboxMessage[]) => composeBrief(state.goal, spec, cwd, notesFor(state, spec.id), messages, instructions, contacts, folders, branch)
@@ -59,20 +73,20 @@ export const runWork = async (ctx: Context, spec: NodeSpec, place: Place) => {
     else if (typeof agent === 'string') return fail(spec.id, agent)
     else {
       const now = nodeNow(spec.id)
-      const { sessionId, unseen } = resumable(ctx, now.turns)
+      const { sessionId, unseen } = turns.resumable(now.turns)
       const messages = [...unseen, ...now.inbox]
-      t = await runTurn(ctx, spec, agent, turn, sessionId ? prompt(messages) : brief(messages), cwd, sessionId, recovery)
+      t = await turns.run(spec, agent, turn, sessionId ? prompt(messages) : brief(messages), cwd, sessionId, recovery)
     }
     // Messages the worker read during the turn must not resume it: take its last commands before looking at its inbox.
-    if (!ctx.stopping) readCommands(log, commandsDir)
+    if (!signal.aborted) readCommands(log, commandsDir)
     recorded = undefined
     recovery = false
-    if (ctx.stopping || isFinal(nodeNow(spec.id))) return
+    if (signal.aborted || isFinal(nodeNow(spec.id))) return
     if (t.exited?.quiet) return fail(spec.id, exitedText(turn, t.exited))
-    if (t.result && t.result.status !== 'done') ask(ctx, spec, t.result)
+    if (t.result && t.result.status !== 'done') ask(log, spec, t.result)
     let inbox = nodeNow(spec.id).inbox
     if (inbox.length || t.result?.status !== 'done') {
-      if (resumable(ctx, nodeNow(spec.id).turns).unknown) return fail(spec.id, `turn ${turn} cannot be resumed: the session is unknown`)
+      if (turns.resumable(nodeNow(spec.id).turns).unknown) return fail(spec.id, `turn ${turn} cannot be resumed: the session is unknown`)
       if (inbox.length) {
         prompt = inboxPrompt
         continue
@@ -87,8 +101,8 @@ export const runWork = async (ctx: Context, spec: NodeSpec, place: Place) => {
     }
     if (t.result.status !== 'done') return // waits for a message to resume it
     if (spec.command) {
-      const c = t.check ?? await ctx.checks.run(spec.id, spec.command, cwd)
-      if (ctx.stopping || isFinal(nodeNow(spec.id))) return
+      const c = t.check ?? await checks.run(spec.id, spec.command, cwd)
+      if (signal.aborted || isFinal(nodeNow(spec.id))) return
       // Messages that arrived during the check come first (an urgent one stopped the check); no fix round is spent.
       inbox = nodeNow(spec.id).inbox
       if (inbox.length) {

@@ -5,7 +5,7 @@
 import { mkdirSync } from 'node:fs'
 import { basename } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
-import type { NodeSpec } from '../contracts/index.ts'
+import type { Event, NodeSpec } from '../contracts/index.ts'
 import { budgetRefusal, childrenOf, completedText, fold, isFinal, openLog } from '../run/index.ts'
 import { askApprovals } from './checks.ts'
 import { readCommands, unreadUrgent } from './commands.ts'
@@ -26,7 +26,11 @@ const MAX_CONCURRENT = 4
 const POLL_MS = 200
 
 export async function runSupervisor(opts: SupervisorOptions): Promise<SupervisorOutcome> {
-  const log = openLog(opts.runDir, opts.onEvent, { takeOver: opts.resume })
+  let afterAppend: ((event: Event) => void) | undefined
+  const log = openLog(opts.runDir, (event) => {
+    opts.onEvent?.(event)
+    afterAppend?.(event)
+  }, { takeOver: opts.resume })
   if (opts.resume) {
     const state = fold(log.events)
     if (state.status !== 'running') {
@@ -44,13 +48,13 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
   const ctx = createContext(opts, log)
   mkdirSync(ctx.commandsDir, { recursive: true })
   const { current, fail, nodeNow, agentOf, stop, checkBudget, checks, results } = ctx
-  const { live: turnGroups, terminate } = ctx.processes
-  const terminations = () => [...ctx.processes.terminations.values(), ...checks.groups.terminations.values()]
+  const { turns } = ctx
+  const terminations = () => [...turns.terminations.values(), ...checks.groups.terminations.values()]
 
   /** Ctrl-C (or SIGTERM) stops the run; a second one while it stops kills every group still being stopped. */
   const onSignal = () => {
     if (!ctx.stopping) return stop()
-    const groups = [ctx.processes.live, ctx.processes.terminations, checks.groups.live, checks.groups.terminations]
+    const groups = [turns.live, turns.terminations, checks.groups.live, checks.groups.terminations]
     for (const pid of new Set(groups.flatMap((g) => [...g.keys()]))) {
       try {
         process.kill(-pid, 'SIGKILL')
@@ -61,7 +65,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
   /** A work node: its turns in its place, then, once its done is accepted, the merge queue. */
   const work = async (spec: NodeSpec) => {
     const place = results.placeFor(spec.id)
-    const summary = await runWork(ctx, spec, place)
+    const summary = await runWork({ log, commandsDir: ctx.commandsDir, signal: ctx.signal, unavailable: ctx.unavailable, turns, checks }, spec, place)
     if (typeof summary === 'string' && !ctx.stopping && !isFinal(nodeNow(spec.id))) enqueue(log, spec.id, place, summary)
   }
 
@@ -85,6 +89,11 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
   let failed: unknown
   try {
     if (opts.resume) await recover(ctx, leads)
+    // A turn's cost is recorded with its end (a worker's turn.ended, a lead's lead.turn), and the budget is checked
+    // then, before anything else runs: no turn starts past it.
+    afterAppend = (event) => {
+      if (event.type === 'turn.ended' || event.type === 'lead.turn') checkBudget()
+    }
     for (;;) {
       const before = log.events.length
       const changed = () => log.events.length !== before
@@ -106,7 +115,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
         if (isFinal(n)) void checks.groups.terminate(pid)
         else if (urgent) checks.interrupt(pid, `message from ${urgent.from}`)
       }
-      for (const [pid, g] of turnGroups) {
+      for (const [pid, g] of turns.live) {
         const n = state.nodes.get(g.node)!
         const urgent = unreadUrgent(n)
         const serving = splitter.splitFor.get(g.node)
@@ -117,7 +126,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
           const reason = isFinal(n) ? n.reason ?? 'node finished' : orphaned ? `${orphaned} finished before its split` : `message from ${urgent!.from}`
           log.append({ type: 'turn.interrupted', node: g.node, turn: g.turn, reason, signal: 'SIGTERM' })
         }
-        if (isFinal(n) || (t && !t.interrupted)) void terminate(pid)
+        if (isFinal(n) || (t && !t.interrupted)) void turns.terminate(pid)
       }
       leads.cancelInRunner(nodes)
       if (changed()) continue
