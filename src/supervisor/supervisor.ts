@@ -62,6 +62,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
     }
   }
 
+  const mergeDeps = { log, signal: ctx.signal, unavailable: ctx.unavailable, runDir: opts.runDir, results, turns, checks }
   /** A work node: its turns in its place, then, once its done is accepted, the merge queue. */
   const work = async (spec: NodeSpec) => {
     const place = results.placeFor(spec.id)
@@ -166,7 +167,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
       if (changed()) continue
 
       const hold = nodes.some((n) => n.status === 'merging') ? results.holdForMerge() : undefined
-      if (hold) merging = mergeNext(ctx).finally(() => {
+      if (hold) merging = mergeNext(mergeDeps).finally(() => {
         merging = undefined
         hold()
       })
