@@ -12,7 +12,7 @@ import { readCommands, unreadUrgent } from './commands.ts'
 import { createContext } from './context.ts'
 import type { SupervisorOptions } from './context.ts'
 import { createLeads } from './leads.ts'
-import { mergeNext } from './merge.ts'
+import { enqueue, mergeNext } from './merge.ts'
 import { recover } from './recover.ts'
 import { createSplitter } from './split.ts'
 import { runWork } from './work.ts'
@@ -56,6 +56,13 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
         process.kill(-pid, 'SIGKILL')
       } catch {} // gone already, or not ours any more
     }
+  }
+
+  /** A work node: its turns in its place, then, once its done is accepted, the merge queue. */
+  const work = async (spec: NodeSpec) => {
+    const place = results.placeFor(spec.id)
+    const summary = await runWork(ctx, spec, place)
+    if (typeof summary === 'string' && !ctx.stopping && !isFinal(nodeNow(spec.id))) enqueue(log, spec.id, place, summary)
   }
 
   const leads = createLeads(ctx, opts.createLeadRunner)
@@ -171,7 +178,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
           break
         }
         const spec = n.spec
-        const done = (spec.kind === 'check' ? checks.runNode(spec, () => results.checkPlace(spec.id)) : runWork(ctx, spec))
+        const done = (spec.kind === 'check' ? checks.runNode(spec, () => results.checkPlace(spec.id)) : work(spec))
           .catch((err) => { if (!ctx.stopping) fail(spec.id, `supervisor error: ${(err as Error).message}`) })
           .finally(() => {
             inFlight.delete(spec.id)

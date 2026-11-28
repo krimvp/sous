@@ -1,11 +1,10 @@
-// The life of a work node (runWork): its turns in its own worktree or folder, messages, result reminders, recoveries,
-// its acceptance check with fix rounds, and queueing it for merging.
+// The life of a work node (runWork): its turns in the place it is given, messages, result reminders, recoveries, and
+// its acceptance check with fix rounds, until its done is accepted.
 import { MAX_SENDS, MAX_WAIT_SECONDS, sendTargets } from '../commands/index.ts'
 import type { NodeSpec, TurnResult } from '../contracts/index.ts'
 import { composeBrief, fixPrompt, inboxPrompt, recoveryPrompt, resultReminder } from '../prompts/index.ts'
 import { isFinal } from '../run/index.ts'
 import type { CheckState, InboxMessage } from '../run/index.ts'
-import { commitAll, createNodeWorktree, currentBranch, head, linkedFolder } from '../workspace/index.ts'
 import { readCommands } from './commands.ts'
 import type { Context } from './context.ts'
 import { notesFor } from './policy.ts'
@@ -14,27 +13,27 @@ import type { Exited } from './turns.ts'
 
 const MAX_FIX_ROUNDS = 2
 
-/** Turns of a work node, in its own worktree or folder, until it is queued for merging, fails, or waits for a message.
+/** Where a work node works: its worktree on its branch (git mode), or its own folder with the folders it links (folder
+ * mode, no branch). */
+export interface Place {
+  cwd: string
+  branch?: string
+  folders?: { workspace: string; output: string }
+}
+
+/** Turns of a work node in `place` until its `done` is accepted (returns its summary), it fails, or it waits for a message.
  * Messages that arrive meanwhile are delivered by resuming the session; a `done` counts only with an empty inbox.
  * A node still `running` after a restart continues from its last turn: a `done` is checked, and a turn
  * without a result is resumed with a recovery note. Every turn resumes the node's established session (`resumable`);
  * without one the node starts again from its brief, with every message it was given. */
-export const runWork = async (ctx: Context, spec: NodeSpec) => {
-  const { workspace, runDir, runId, folder, log, commandsDir, current, nodeNow, agentOf, fail, nodeFolder, integrationTree, resultsDir } = ctx
+export const runWork = async (ctx: Context, spec: NodeSpec, place: Place) => {
+  const { log, commandsDir, current, nodeNow, agentOf, fail } = ctx
+  const { cwd, branch, folders } = place
   const state = current()
   const node = state.nodes.get(spec.id)!
   // A recorded result settles without the agent; only a new turn needs it to be available.
   const agent = agentOf(state, node)
   const instructions = typeof agent === 'string' ? undefined : agent.instructions
-  let cwd = nodeFolder(spec.id)
-  let branch: string | undefined
-  if (folder) linkedFolder(cwd, workspace, resultsDir())
-  else {
-    const tree = createNodeWorktree(workspace, runId, runDir, spec.id, head(integrationTree().path))
-    if (tree.base) log.append({ type: 'worktree.created', node: spec.id, branch: tree.branch, path: tree.path, base: tree.base })
-    ;({ path: cwd, branch } = tree)
-  }
-  const folders = folder ? { workspace, output: resultsDir() } : undefined
   const contacts = spec.standing ? undefined : { ...sendTargets(state, spec.id), max: MAX_SENDS, maxWait: MAX_WAIT_SECONDS }
   const brief = (messages: InboxMessage[]) => composeBrief(state.goal, spec, cwd, notesFor(state, spec.id), messages, instructions, contacts, folders, branch)
   // The next turn's prompt in the session it resumes, given the messages that session has not seen.
@@ -105,13 +104,6 @@ export const runWork = async (ctx: Context, spec: NodeSpec) => {
         continue
       }
     }
-    if (folder) return void log.append({ type: 'merge.queued', node: spec.id })
-    // The worker must leave its worktree on its branch: what is committed elsewhere would never be merged.
-    const on = currentBranch(cwd)
-    if (on !== branch) {
-      return fail(spec.id, `the worker left branch ${branch}: its worktree ${cwd} is on ${on ? `branch ${on}` : 'a detached HEAD'}, so its work is not committed or merged`)
-    }
-    commitAll(cwd, `${spec.id}: ${t.result.summary}`)
-    return void log.append({ type: 'merge.queued', node: spec.id, branch })
+    return t.result.summary
   }
 }

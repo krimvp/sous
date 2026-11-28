@@ -1,9 +1,11 @@
-// Where the run's results gather: the integration worktree (git mode) or the output folder (folder mode), the folders
-// of folder-mode nodes, and who may use the results at a time: one merge, or any number of check nodes, never both.
+// Where the run's results gather: the integration worktree (git mode) or the output folder (folder mode); where a node
+// works (a worktree from the integration branch, or a folder of its own); and who may use the results at a time: one
+// merge, or any number of check nodes, never both.
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import type { EventLog } from '../run/index.ts'
-import { createIntegration, currentBranch, ensureRepo, linkedFolder } from '../workspace/index.ts'
+import { createIntegration, createNodeWorktree, currentBranch, ensureRepo, head, linkedFolder } from '../workspace/index.ts'
+import type { Place } from './work.ts'
 
 export type Results = ReturnType<typeof createResults>
 
@@ -32,6 +34,14 @@ export function createResults(workspace: string, runDir: string, runId: string, 
     mkdirSync(output, { recursive: true })
     return output
   }
+  /** Where work node `id` works: its own worktree, from the integration branch's head, and its branch (git mode); or its
+   * own folder, linking the workspace and the results (folder mode). */
+  const placeFor = (id: string): Place => {
+    if (folder) return { cwd: linkedFolder(nodeFolder(id), workspace, resultsDir()), folders: { workspace, output: resultsDir() } }
+    const tree = createNodeWorktree(workspace, runId, runDir, id, head(integrationTree().path))
+    if (tree.base) log.append({ type: 'worktree.created', node: id, branch: tree.branch, path: tree.path, base: tree.base })
+    return { cwd: tree.path, branch: tree.branch }
+  }
   /** Where check node `id` runs: the results, or in folder mode its own folder linking the workspace and the results. */
   const checkPlace = (id: string) => (folder ? linkedFolder(nodeFolder(id), workspace, resultsDir()) : resultsDir())
 
@@ -51,5 +61,5 @@ export function createResults(workspace: string, runDir: string, runId: string, 
     return () => void checking--
   }
 
-  return { folder, nodeFolder, integrationTree, resultsDir, checkPlace, holdForMerge, holdForCheck }
+  return { folder, nodeFolder, integrationTree, resultsDir, placeFor, checkPlace, holdForMerge, holdForCheck }
 }

@@ -1,16 +1,31 @@
-// The merge queue: merge (git mode) or collect (folder mode) the first queued node into the results, one at a time;
-// run its check after a clean merge; hand a conflict or a failing check to the integrator and verify its answer
-// (integrate); fail a merge and drop it from the integration branch (mergeFailed).
+// The merge queue: a done work node joins it (enqueue); merge (git mode) or collect (folder mode) the first queued node
+// into the results, one at a time; run its check after a clean merge; hand a conflict or a failing check to the
+// integrator and verify its answer (integrate); fail a merge and drop it from the integration branch (mergeFailed).
 import { INTEGRATOR } from '../contracts/index.ts'
 import type { NodeSpec } from '../contracts/index.ts'
 import { integratorAgent } from '../definitions/index.ts'
 import { INTEGRATOR_BRIEF, inboxPrompt, integratorPrompt, mergeRequest, recoveryPrompt } from '../prompts/index.ts'
 import { isFinal } from '../run/index.ts'
-import type { InboxMessage, NodeState, RunState } from '../run/index.ts'
-import { changedFiles, collect, hasChanges, head, merge, mergedOnto, mergeInProgress, resetTo, uncommitted, withConflictMarkers } from '../workspace/index.ts'
+import type { EventLog, InboxMessage, NodeState, RunState } from '../run/index.ts'
+import { changedFiles, collect, commitAll, currentBranch, hasChanges, head, merge, mergedOnto, mergeInProgress, resetTo, uncommitted, withConflictMarkers } from '../workspace/index.ts'
 import { SUPERVISOR } from './commands.ts'
 import type { Context } from './context.ts'
 import { exitedText, resumable, runTurn } from './turns.ts'
+import type { Place } from './work.ts'
+
+/** Queue a done work node, worked in `place`, for merging. Git mode: the worker must have left its worktree on its
+ * branch, since what is committed elsewhere would never be merged; what it left uncommitted is committed there. */
+export const enqueue = (log: EventLog, id: string, place: Place, summary: string) => {
+  const { cwd, branch } = place
+  if (branch === undefined) return void log.append({ type: 'merge.queued', node: id })
+  const on = currentBranch(cwd)
+  if (on !== branch) {
+    const reason = `the worker left branch ${branch}: its worktree ${cwd} is on ${on ? `branch ${on}` : 'a detached HEAD'}, so its work is not committed or merged`
+    return void log.append({ type: 'node.failed', node: id, reason })
+  }
+  commitAll(cwd, `${id}: ${summary}`)
+  log.append({ type: 'merge.queued', node: id, branch })
+}
 
 /** Drop the node's merge from the integration branch and fail the node; its parent hears of it. */
 const mergeFailed = (ctx: Context, id: string, reason: string, onto?: string) => {
