@@ -24,8 +24,8 @@ This document is the reference for contributors. It uses "the person" for the hu
    turns that decide what to do through a small set of tools and then exit. Nothing depends on a model
    remembering to keep going.
 2. **Everything runs in turns.** A turn is one process invocation (or one lead call) that ends with a
-   structured result. Agents never talk to a running process; messages wait in an inbox and are delivered
-   when the next turn starts. Urgent messages interrupt the current turn and resume it.
+   structured result. Messages wait in an inbox. A worker can read them during its turn with `receive`.
+   The next turn gets any unread messages. Urgent messages interrupt the current turn and resume it.
 3. **One writer, one log.** The supervisor is the only process that writes state. The append-only event
    log is the source of truth, and everything else (status, inboxes, traces) is derived from it.
 4. **Workers are not framework agents.** A worker sits behind a small adapter interface. Claude, Codex,
@@ -308,8 +308,10 @@ moved, a change of plan) tells them with `send`, without stopping, and reads wha
 - **Two ways in, one way through.** Claude, Codex and Droid workers have `send` and `receive` tools from sous's MCP server
   (`src/mcp.ts`, stdio JSON-RPC on Node built-ins), which their harness starts for the turn; every worker can also run
   `sous send <to> 'text'`, whose full command its brief gives (Pi workers use only this). Both check the message and
-  write a command file `{type: "send", from, to, text}`; the supervisor checks it again when it applies it and appends
-  a `message` with `sent: true`. It stays the only writer.
+  write a command file `{type: "send", from, turn, to, text}`; the supervisor checks it again when it applies it and appends
+  a `message` with `sent: true`. A successful call means queued. The supervisor drops a command from a superseded
+  turn without waking the new turn. It can still drain the last commands just after `turn.ended`, and accepts
+  older command files that lack a turn number.
 - **Identity.** The supervisor starts each worker turn of the tree with `SOUS_RUN_DIR`, `SOUS_NODE` and `SOUS_TURN`
   (`TurnSpec.env`), which both ways read; no other `SOUS_*` variable of the supervisor's environment reaches a turn or a
   check, so a standing node, which gets none, or a check does not take on the identity of an outer run's worker when
@@ -328,7 +330,9 @@ moved, a change of plan) tells them with `send`, without stopping, and reads wha
   from an earlier turn takes nothing, and an urgent message already read does not interrupt the turn. A second
   `receive` before the supervisor applies the first skips them too (it reads pending commands). When a turn ends, the
   supervisor applies the worker's pending commands before looking at its inbox, so a worker that read its messages
-  and finished is not resumed with them.
+  and finished is not resumed with them. A read cursor must name an actual message in this inbox. The MCP client
+  can cancel a pending receive with `notifications/cancelled` and its request ID. Closing stdin cancels all waits.
+  Cancellation before a message arrives leaves it unread. A receive that already claimed a message has finished.
 - **Delivery** of what a worker does not `receive` follows the usual rules: the recipient reads it when its current
   turn ends, and a worker's `done`
   counts only with an empty inbox, so a sibling cannot finish without having read it; a waiting worker resumes with
@@ -460,7 +464,12 @@ no command. Once its `needs` complete, the supervisor sends its brief to `person
 it as an approval request and `sous status` lists it. `sous approve <gate>` completes it with summary "approved
 by person"; `sous cancel <gate>` rejects it (it fails as cancelled, so nodes that need it fail, and its lead is
 told). A gate takes no messages, and a lead waiting only on a gate (or on a child lead whose split awaits the person's
-approval) is not reminded. Nothing checks who wrote a command file: workers run as the person with full permissions
+approval) is not reminded. Once a top-level node fails, the run cannot succeed. The supervisor fails all unfinished
+gates with the reason, including ones already waiting, so their dependants cannot run. Approval is refused even
+before that event is written. Independent work continues. A failure inside a lead's subtree is for that lead to
+handle and does not by itself close gates.
+
+Nothing checks who wrote a command file: workers run as the person with full permissions
 and get `SOUS_RUN_DIR`, so a worker, or anything it runs, can write one too and approve a gate or a split, answer as
 the person or cancel a node. Until workers are sandboxed (#43), a gate protects only as far as the person trusts the
 run's agents.
@@ -712,7 +721,7 @@ For non-code work and machines without git. Nothing runs git.
 
 A finished git-mode run leaves its result branch, the integration worktree and a worktree and branch per work node.
 `sous run` and `sous status` end a finished git-mode run with one `next:` line naming what still applies:
-`sous diff`, `git merge sous/<run>` (a completed run not yet in `HEAD`), `sous clean` (worktrees left) or `sous clean
+`sous diff`, `git merge sous/<run>` (a completed run without outstanding top-level check failures, not yet in `HEAD`), `sous clean` (worktrees left) or `sous clean
 --branches` (the result is in `HEAD`).
 
 - **`sous diff [run-id] [--stat]`** runs `git diff` from `integration.created.base` to the head of `sous/<run>`, with
@@ -802,6 +811,9 @@ error does the same before the supervisor exits with it. Either way `sous run` a
    records `budget.reached` and stops before it starts a turn or resumes the lead runner. Nothing is run twice.
 10. **Recovery spends budget.** Each recovery turn counts as an attempt: a node that would need a fourth
    fails with "a supervisor stop cut its turn short after 3 recoveries" (a constant, not a setting).
+   A worker spends one of its two acceptance fixes or its single missing-result reminder when that turn starts.
+   `turn.started.retry` records `fix` or `reminder` even if that turn is interrupted. A message that takes precedence
+   over a failed check spends no fix. Older logs remain readable but lack retry markers for earlier attempts.
 
 Pi runs its tool commands in their own session, outside the turn's process group. In the v2 real run (Roadmap),
 after `sous run` was killed with SIGKILL, Pi and its running `sleep` survived (reparented); `sous resume`
@@ -979,16 +991,27 @@ reported, the turns that reported none, the budget), `budget` when the run stopp
 turn), what waits for the person (`waiting`: questions, gates and proposed splits, each with its full text, the seq of
 the event that asked, and the commands that answer it), the latest three refused commands, and `sous resume <id>` when
 stopped (`sous resume <id> --max-cost <usd>` at its budget). An ask is `sent` when a command file in `commands/` names its node (or cancels an ancestor) and no event
-records that file yet; `sous status` marks it `(answer sent)`.
+records that file yet. `sous status` marks it `(answer sent)`. Readers scan command files before reading the log.
+If an approval file disappears while being read, its effect is already in the log.
 
-`sous wait [run-id] [--timeout <seconds>] [--json]` lets an agent drive a run without reading its printed log. It polls
-the same status every 500 ms (it only reads) and returns when the run is over, its supervisor is gone, or something
+`sous wait [run-id] [--timeout <seconds>] [--json]` lets an agent drive a run without reading its printed log.
+It returns when the run is over, its supervisor is gone, or something
 waits for the person, printing why and the status (`--json`: the `RunStatus` with `wait`, the reason). Exit codes
 (`WAIT_EXIT_CODES`): 0 completed; 3 failed, or completed with a top-level lead that completed over failed checks; 4
 waits for the person; 5 stopped (resume needed); 6 timeout; 1 and 2 keep their meaning (a refusal, a command line not
 understood). A run stopped at its cost budget is `stopped` too (exit 5): it needs the same `sous resume`, with a higher
 `--max-cost`, which `resume` names, and `budget` says why. A run seen without a live supervisor is looked at once more after a poll before it counts as stopped, as
 `sous run` releases the lock for a moment between creating the run and starting its supervisor.
+
+`status --json` and `wait --json` report `seq`, the last complete event used for the entire snapshot.
+`sous wait <run-id> --after <seq>` also returns on progress (`changed`, exit 7). The cursor is local to the named run.
+A cursor ahead of the log is refused. Completion, failure, a stopped supervisor or an open request takes priority.
+Several events can advance the cursor at once. Pending command files and output ages can change without advancing it.
+
+Like [Comitia's waits](https://github.com/krimvp/comitia/blob/cede54919681f0983709230804e0c1587e72fe63/crates/comitia-http/MCP.md),
+these waits treat a notification as a reason to read again. `wait` and a blocking `receive` watch the log before
+reading. The supervisor watches the command directory. Each rechecks at least once a second in case notifications
+are unavailable or missed. Only the supervisor writes events. A waiter computes Git results and usage only on return.
 
 `wait` returns for any ask that waits, not only for one that appeared after it started: a run that asks before the
 agent's first `wait` must not leave it blocked. What makes `wait`, `answer`, `wait` correct is `sent`: an ask whose
@@ -1184,7 +1207,7 @@ fake-harness tests only.
   the worktree; leaving them out needs a Codex option or a separate `CODEX_HOME` that shares the login safely, and
   worktrees outside the workspace.
 - Agents already running outside a run (#40). Today such an agent can act as the person (`sous answer`, `approve`,
-  `cancel`, and reading `events.jsonl`), but cannot receive deliveries without polling or do a node or a role. The
+  `cancel`, and `wait --after` for progress), but cannot take a node or a role. The
   smallest step is a bridge process that mirrors chosen events to a message service and turns its messages into
   command files, keeping the supervisor the only writer. Next would be a runtime whose turns are requests over that
   service with a deadline; an advisory role such as the splitter, which has a fallback, is the safe first user.

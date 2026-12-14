@@ -418,3 +418,45 @@ test('a person command survives a crash on either side of removing its file, and
     assert.equal(existsSync(join(runDir, 'commands', 'approve.json')), false)
   }
 })
+
+test('resume preserves the two fixes and the single result reminder across interrupted turns', async (t) => {
+  const done: FakeStep = { result: { status: 'done', summary: 'finished' } }
+  for (const fix of [true, false]) {
+    const miss = { say: 'still working' }
+    const w = work('w', fix ? [done, LONG, done, done, done] : [miss, LONG, miss, done])
+    if (fix) w.command = 'false'
+    const { workspace, graph, sessions } = workspaceWith([w])
+    const run = sous(['run', graph], workspace, sessions)
+    t.after(() => run.child.kill('SIGINT'))
+    await workerAt(workspace, sessions, 'w', 2)
+    run.child.kill('SIGINT')
+    await run.exitWithin()
+    const resumed = sous(['resume'], workspace, sessions)
+    const code = await resumed.exitWithin()
+    const node = fold(readEvents(runDirOf(workspace)!)).nodes.get('w')!
+    assert.equal(node.turns.length, fix ? 4 : 3, resumed.output())
+    assert.equal(code, 1)
+    assert.match(node.reason!, fix ? /after 2 fix rounds/ : /without a structured result/)
+  }
+})
+
+test('a top-level failure closes waiting gates and prevents new approval requests, including on resume', async () => {
+  const { workspace, sessions, runDir } = runWith([
+    { id: 'early', kind: 'gate', brief: 'Early?' },
+    { id: 'review', kind: 'check', command: 'false' },
+    { id: 'verify', kind: 'check', command: 'true' },
+    { id: 'ship', kind: 'gate', needs: ['verify'], brief: 'Ship?' },
+    { id: 'publish', kind: 'check', needs: ['early'], command: 'true' },
+  ], [
+    { type: 'message', from: 'early', to: 'person', body: 'Early?', mode: 'queue' },
+    { type: 'node.failed', node: 'review', reason: 'failed review' },
+  ])
+  const resumed = await resumeWithin(workspace, sessions, 3000)
+  const events = readEvents(runDir)
+  const state = fold(events)
+  assert.equal(state.status, 'failed', resumed.output)
+  assert.equal(state.nodes.get('verify')!.status, 'completed')
+  for (const id of ['early', 'ship']) assert.match(state.nodes.get(id)!.reason!, /review/)
+  assert.equal(state.nodes.get('publish')!.checks.length, 0)
+  assert.ok(!events.some((e) => e.type === 'message' && e.from === 'ship'))
+})

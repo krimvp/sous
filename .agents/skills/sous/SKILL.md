@@ -79,10 +79,15 @@ Leads may read files before splitting. In folder mode, workers and checks run in
    | 3 | `failed` | the run failed, or completed with failed checks: read `reason`, `summary` and the failed nodes' `summary` |
    | 4 | `waiting` | each `waiting` item has `kind` (question, gate, split), `node`, `text` and the `commands` that answer it: decide, or ask the user, run one, then `wait` again |
    | 5 | `stopped` | the supervisor is gone (Ctrl-C, a crash): `$M resume $id > resume.log 2>&1 &`, then `wait` again. With `budget` set, the run reached its `--max-cost`: tell the user what it spent (`budget.spentUsd`) and resume only with a higher budget they agree to (`$M resume $id --max-cost <usd>`; `resume` without one is refused) |
-   | 6 | `timeout` | nothing changed yet: look at `nodes` if you want, then `wait` again |
+   | 6 | `timeout` | no decision or outcome yet. Inspect `nodes` as needed, then wait again |
+   | 7 | `changed` | Only with `--after`. Use the new snapshot's `seq` for the same run on the next wait |
    | 1, 2 | | sous refused the command (no such run, a bad option): it says why on stderr |
 
    The `commands` start with `sous`: run them as `$M …`, with `<answer>` or `<changes>` replaced.
+
+   For progress updates, take `id` and `seq` from the same status snapshot and call
+   `$M wait "$id" --after "$seq" --json --timeout 60`. Several events may arrive together. For decisions alone,
+   omit `--after` so routine progress costs no agent turns.
 
    Name the run (`$id`): without one `wait` follows the latest run, which until yours exists is an older one. An ask
    you answered does not stop the next `wait` while the run applies the answer (`sent: true`); one you leave

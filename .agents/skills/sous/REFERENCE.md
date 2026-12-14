@@ -6,7 +6,7 @@
 sous run <graph.json | "goal"> [--agents <file>] [--max-depth <n>] [--max-cost <usd>] [--approve-splits] [--workspace <dir>]
 sous resume [run-id] [--max-cost <usd>] [--workspace <dir>]   (--max-cost: stop once the cost reported reaches it; resume raises it)
 sous status [run-id] [--json] [--workspace <dir>]   (the run as a tree with a `usage:` line of tokens and reported cost, or as one JSON document: see below)
-sous wait [run-id] [--timeout <seconds>] [--json] [--workspace <dir>]   (blocks until the run needs you or is over)
+sous wait [run-id] [--after <seq>] [--timeout <seconds>] [--json] [--workspace <dir>]   (blocks until the run needs you or is over)
 sous runs [--workspace <dir>]   (every run, newest first: id, running/stopped/completed/failed, start, first line of the goal)
 sous answer <node> "text" [run-id] [--workspace <dir>]
 sous approve <node> [run-id] [--workspace <dir>]
@@ -49,6 +49,7 @@ text. `sous wait --json` prints it with `"wait"`, why it returned.
 ```jsonc
 {
   "id": "20261114T092641Z-ef7f",
+  "seq": 25,                     // last complete event in this snapshot
   "state": "running",            // running | stopped (not over, supervisor gone: resume) | completed | failed
   "goal": "…", "mode": "git",    // git | folder
   "summary": "…",                // run.completed's summary, once completed
@@ -77,8 +78,9 @@ text. `sous wait --json` prints it with `"wait"`, why it returned.
 }
 ```
 
-Commands name the run (`… <run-id>`) when the workspace has more than one run. `sous wait` polls every 500 ms and only
-reads the run's files. It returns, with exit code:
+Commands name the run (`… <run-id>`) when the workspace has more than one run. `sous wait` watches the log with a
+timed fallback. Use `sous wait <id> --after <seq> --json` for progress, passing the id and seq from one snapshot.
+A decision or outcome takes priority over progress. A cursor beyond the current log is refused.
 
 | exit | `wait` | when |
 |---|---|---|
@@ -87,6 +89,7 @@ reads the run's files. It returns, with exit code:
 | 4 | `waiting` | something waits for you that no sent command answers yet (also when it already waited before `wait` started) |
 | 5 | `stopped` | the run is not over and its supervisor is gone: `sous resume <id>` |
 | 6 | `timeout` | none of these within `--timeout` (default: no limit) |
+| 7 | `changed` | only with `--after`, one or more events were appended |
 | 1, 2 | | sous refused the command (as for every command) |
 
 ## Definitions (graph file or `--agents` file)

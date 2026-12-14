@@ -35,10 +35,14 @@ const apply = (log: EventLog, path: string, command: string) => {
   } catch {}
   if (cmd?.type === 'send') {
     // Checked again now: the run may have moved on since the worker sent it. A refusal reaches the sender instead.
-    const why = sendRefusal(current(), cmd.from, cmd.to, cmd.text)
+    const state = current()
+    const sender = state.nodes.get(cmd.from)
+    // The final drain can follow turn.ended. Discard stale commands without waking a newer turn.
+    // Older versions wrote sends without a turn. Accept those on resume as before.
+    if (cmd.turn !== undefined && sender?.turns.at(-1)?.number !== cmd.turn) return
+    const why = sendRefusal(state, cmd.from, cmd.to, cmd.text)
     if (!why) return void log.append({ type: 'message', from: cmd.from, to: cmd.to, body: cmd.text, mode: 'queue', command, sent: true })
     // A sender waiting to merge is not told: the message would take it out of the merge queue.
-    const sender = current().nodes.get(cmd.from)
     if (sender?.spec.kind === 'work' && !isFinal(sender) && sender.status !== 'merging') {
       log.append({ type: 'message', from: SUPERVISOR, to: cmd.from, body: `Your message to ${cmd.to} was not delivered: ${why}`, mode: 'queue', command })
     }
@@ -47,7 +51,8 @@ const apply = (log: EventLog, path: string, command: string) => {
   if (cmd?.type === 'receive') {
     const n = current().nodes.get(cmd.node)
     // Only the node's current turn reads: a process left over from an earlier turn takes nothing.
-    if (n?.spec.kind === 'work' && !n.spec.standing && !isFinal(n) && Number.isInteger(cmd.upTo) && n.turns.at(-1)?.number === cmd.turn) {
+    if (n?.spec.kind === 'work' && !n.spec.standing && !isFinal(n) && n.turns.at(-1)?.number === cmd.turn &&
+      n.inbox.some((m) => m.seq === cmd.upTo)) {
       log.append({ type: 'inbox.read', node: cmd.node, turn: cmd.turn, upTo: cmd.upTo, command })
     }
     return

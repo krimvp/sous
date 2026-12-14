@@ -6,7 +6,7 @@
 import { closeSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { PERSON } from '../contracts/index.ts'
-import type { HarnessName, LeadResult, LeadTurnSpec, NodeSpec, ParsedTurn, TurnResult, TurnSpec, WorkerAdapter } from '../contracts/index.ts'
+import type { HarnessName, LeadResult, LeadTurnSpec, NodeSpec, ParsedTurn, TurnResult, TurnSpec, WorkerAdapter, WorkerRetry } from '../contracts/index.ts'
 import { agentFor } from '../definitions/index.ts'
 import type { Agent, Unavailable } from '../definitions/index.ts'
 import { fold, procStartTime } from '../run/index.ts'
@@ -97,7 +97,9 @@ export function createTurns(log: EventLog, getAdapter: (name: HarnessName) => Wo
   }
 
   /** `lead`: the turn is a lead's (a lead on a CLI harness), read only and ending with a lead result. */
-  const run = async (spec: NodeSpec, agent: Agent, turn: number, prompt: string, cwd: string, sessionId?: string, recovery = false, lead?: LeadTurnSpec) => {
+  const run = async (spec: NodeSpec, agent: Agent, turn: number, prompt: string, cwd: string, sessionId?: string,
+    options: { recovery?: boolean; lead?: LeadTurnSpec; retry?: WorkerRetry } = {}) => {
+    const { lead, recovery, retry } = options
     const adapter = getAdapter(agent.runs as HarnessName)
     if (lead && !adapter.lead) throw new Error(`${adapter.name} has no lead mode`)
     const dir = join(runDir, 'nodes', spec.id)
@@ -116,7 +118,7 @@ export function createTurns(log: EventLog, getAdapter: (name: HarnessName) => Wo
     log.append({
       type: 'turn.started', node: spec.id, turn, mode, harness: adapter.name, agent: agent.name, ...(agent.model !== undefined ? { model: agent.model } : {}),
       pid, startTime: procStartTime(pid),
-      outFile: turnSpec.outFile, errFile: turnSpec.errFile, prompt, ...(recovery ? { recovery } : {}),
+      outFile: turnSpec.outFile, errFile: turnSpec.errFile, prompt, ...(recovery ? { recovery } : {}), ...(retry ? { retry } : {}),
     })
     live.set(pid, { node: spec.id, turn })
     let ended = false

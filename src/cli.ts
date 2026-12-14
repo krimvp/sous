@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { main } from './cli/index.ts'
 
 if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [{ getAdapter, listCodexServers }, { createLeadRunner, leadCredential, loginProblem }] = await Promise.all([import('./adapters/index.ts'), import('./lead/index.ts')])
-  process.exitCode = await main(process.argv.slice(2), { getAdapter, createLeadRunner, leadCredential, listCodexServers, loginProblem })
+  process.exitCode = await main(process.argv.slice(2), async () => {
+    const [{ getAdapter, listCodexServers }, { createLeadRunner, leadCredential, loginProblem }] = await Promise.all([import('./adapters/index.ts'), import('./lead/index.ts')])
+    return { getAdapter, createLeadRunner, leadCredential, listCodexServers, loginProblem }
+  })
 }

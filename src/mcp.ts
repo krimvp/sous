@@ -29,7 +29,7 @@ function sendTool() {
     name: 'send',
     description: `Tell ${whom || 'nobody (you have no lead or siblings)'} something they must know while you work: an interface you ` +
       `settled, a file you moved, a change of plan. ${lead ? 'Your lead sees every message. ' : ''}At most ${MAX_SENDS} messages; ` +
-      'they are read when the recipient\'s turn ends, so do not wait for an answer.',
+      'workers can receive mid-turn. No reply is guaranteed. For a required decision, return needs_input.',
     inputSchema: SEND_SCHEMA,
   }
 }
@@ -54,7 +54,7 @@ const refused = (why: string) => ({ content: [{ type: 'text', text: `not done: $
 /** MCP protocol versions this server speaks, the latest first. */
 const VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05']
 
-async function handle(req: Request): Promise<unknown> {
+async function handle(req: Request, signal?: AbortSignal): Promise<unknown> {
   switch (req.method) {
     case 'initialize':
       return {
@@ -69,6 +69,7 @@ async function handle(req: Request): Promise<unknown> {
     case 'tools/call': {
       const { name, arguments: args } = req.params ?? {}
       if (name !== 'send' && name !== 'receive') throw Object.assign(new Error(`unknown tool ${name}`), { code: -32602 })
+      if (args !== undefined && (!args || typeof args !== 'object' || Array.isArray(args))) return refused('arguments must be an object')
       // An argument the tool does not take is refused, so the model corrects the call instead of trusting an empty answer.
       const takes = Object.keys((name === 'send' ? SEND_SCHEMA : RECEIVE_TOOL.inputSchema).properties)
       const unknown = Object.keys(args ?? {}).filter((k) => !takes.includes(k))
@@ -79,8 +80,8 @@ async function handle(req: Request): Promise<unknown> {
         return refused('receive takes wait_seconds as a number')
       }
       const r = name === 'send'
-        ? workerSend(runDir!, node!, args!.to, args!.body)
-        : await workerReceive(runDir!, node!, Number(turn), args?.wait_seconds ?? 0)
+        ? workerSend(runDir!, node!, Number(turn), args!.to, args!.body)
+        : await workerReceive(runDir!, node!, Number(turn), args?.wait_seconds ?? 0, signal)
       return { content: [{ type: 'text', text: r.text }], isError: !r.ok }
     }
     default:
@@ -90,7 +91,13 @@ async function handle(req: Request): Promise<unknown> {
 
 const reply = (message: object) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n')
 
-createInterface({ input: process.stdin }).on('line', async (line) => {
+// A disconnected or cancelled wait must never claim a later delivery.
+const pending = new Map<number | string, AbortController>()
+const input = createInterface({ input: process.stdin })
+input.on('close', () => {
+  for (const controller of pending.values()) controller.abort()
+})
+input.on('line', async (line) => {
   if (!line.trim()) return
   let req: Request
   try {
@@ -99,10 +106,20 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     return reply({ id: null, error: { code: -32700, message: 'parse error' } })
   }
   if (typeof req !== 'object' || req === null || Array.isArray(req)) return reply({ id: null, error: { code: -32600, message: 'invalid request' } })
-  if (req.id === undefined) return // a notification
+  if (req.id === undefined) {
+    if (req.method === 'notifications/cancelled') pending.get(req.params?.requestId)?.abort()
+    return
+  }
+  if (pending.has(req.id)) return reply({ id: req.id, error: { code: -32600, message: 'request ID already in use' } })
+  const controller = req.method === 'tools/call' && req.params?.name === 'receive' ? new AbortController() : undefined
+  if (controller) pending.set(req.id, controller)
   try {
-    reply({ id: req.id, result: await handle(req) })
+    const result = await handle(req, controller?.signal)
+    // A receive that already wrote its command finished before cancellation. Return the claimed message.
+    reply({ id: req.id, result })
   } catch (err) {
-    reply({ id: req.id, error: { code: (err as { code?: number }).code ?? -32603, message: (err as Error).message } })
+    if (!controller?.signal.aborted) reply({ id: req.id, error: { code: (err as { code?: number }).code ?? -32603, message: (err as Error).message } })
+  } finally {
+    if (controller) pending.delete(req.id)
   }
 })

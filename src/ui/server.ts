@@ -7,7 +7,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join, resolve } from 'node:path'
 import type { Event, TraceItem } from '../contracts/index.ts'
-import { awaitsSplitApproval, fold, isFinal, listRuns, liveStatus, lockHolder, readEvents } from '../run/index.ts'
+import { fold, isFinal, listRuns, liveStatus, lockHolder, pendingQuestions, readEvents } from '../run/index.ts'
 import type { RunState } from '../run/index.ts'
 import { loadRun, runTokens, tokensOf, usagesOf, viewRun } from '../trace/index.ts'
 import type { NodeView, ParseTurn, RunView } from '../trace/index.ts'
@@ -146,11 +146,7 @@ function summarize(runDir: string, { state, view }: ReturnType<typeof readRun>) 
 
 /** Messages to the person still waiting for an answer: questions, gates to approve, splits to approve. */
 function openQuestions(state: RunState) {
-  return state.questions.filter((q) => !isFinal(state.nodes.get(q.from))).map((q) => {
-    const node = state.nodes.get(q.from)
-    const kind = node?.spec.kind === 'gate' ? 'gate' : node && awaitsSplitApproval(node) ? 'split' : 'question'
-    return { from: q.from, body: q.body, kind }
-  })
+  return pendingQuestions(state).map(({ from, body, kind }) => ({ from, body, kind }))
 }
 
 /** A stretch of time a node was busy, for the timeline. `end` is absent while it goes on. */

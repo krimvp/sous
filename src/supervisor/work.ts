@@ -1,7 +1,7 @@
 // The life of a work node (runWork): its turns in the place it is given, messages, result reminders, recoveries, and
 // its acceptance check with fix rounds, until its done is accepted.
 import { MAX_SENDS, MAX_WAIT_SECONDS, sendTargets } from '../commands/index.ts'
-import type { NodeSpec, TurnResult } from '../contracts/index.ts'
+import type { NodeSpec, TurnResult, WorkerRetry } from '../contracts/index.ts'
 import { composeBrief, fixPrompt, inboxPrompt, recoveryPrompt, resultReminder } from '../prompts/index.ts'
 import type { Unavailable } from '../definitions/index.ts'
 import { fold, isFinal } from '../run/index.ts'
@@ -56,7 +56,8 @@ export const runWork = async (deps: WorkDeps, spec: NodeSpec, place: Place) => {
   let recorded: { result?: TurnResult; check?: CheckState } | undefined
   const last = node.turns.at(-1)
   if (node.status === 'running' && last) {
-    if (last.result) recorded = { result: last.result, check: last.check }
+    // A normal exit without a result must still spend a reminder (or fail) if we stopped before settling it.
+    if (last.result || (!last.interrupted && last.exitCode != null)) recorded = { result: last.result, check: last.check }
     else {
       const recoveries = node.turns.filter((t) => t.recovery).length
       if (recoveries >= MAX_RECOVERIES) return fail(spec.id, `a supervisor stop cut its turn short after ${MAX_RECOVERIES} recoveries`)
@@ -64,8 +65,9 @@ export const runWork = async (deps: WorkDeps, spec: NodeSpec, place: Place) => {
       prompt = recoveryPrompt
     }
   }
-  let fixRounds = 0
-  let reminded = false
+  // Count actual retry starts from the log: an incoming message can displace a fix before it starts.
+  const retries = (kind: WorkerRetry) => nodeNow(spec.id).turns.filter((t) => t.retry === kind).length
+  let retry: WorkerRetry | undefined
   for (;;) {
     const turn = nodeNow(spec.id).turns.length + (recorded ? 0 : 1)
     let t: { result?: TurnResult; check?: CheckState; exited?: Exited }
@@ -75,7 +77,8 @@ export const runWork = async (deps: WorkDeps, spec: NodeSpec, place: Place) => {
       const now = nodeNow(spec.id)
       const { sessionId, unseen } = turns.resumable(now.turns)
       const messages = [...unseen, ...now.inbox]
-      t = await turns.run(spec, agent, turn, sessionId ? prompt(messages) : brief(messages), cwd, sessionId, recovery)
+      t = await turns.run(spec, agent, turn, sessionId ? prompt(messages) : brief(messages), cwd, sessionId, { recovery, retry })
+      retry = undefined
     }
     // Messages the worker read during the turn must not resume it: take its last commands before looking at its inbox.
     if (!signal.aborted) readCommands(log, commandsDir)
@@ -93,8 +96,8 @@ export const runWork = async (deps: WorkDeps, spec: NodeSpec, place: Place) => {
       }
     }
     if (!t.result) {
-      if (reminded) return fail(spec.id, `turn ${turn} ended without a structured result${t.exited ? `; ${t.exited.stderr}` : ''}`)
-      reminded = true
+      if (retries('reminder')) return fail(spec.id, `turn ${turn} ended without a structured result${t.exited ? `; ${t.exited.stderr}` : ''}`)
+      retry = 'reminder'
       // Messages a turn without output took come again instead, with the result asked for.
       prompt = (messages) => (messages.length ? inboxPrompt(messages) : resultReminder())
       continue
@@ -110,10 +113,10 @@ export const runWork = async (deps: WorkDeps, spec: NodeSpec, place: Place) => {
         continue
       }
       if (c.exitCode !== 0) {
-        if (fixRounds === MAX_FIX_ROUNDS) {
+        if (retries('fix') >= MAX_FIX_ROUNDS) {
           return fail(spec.id, `acceptance check still fails after ${MAX_FIX_ROUNDS} fix rounds (exit ${c.exitCode})`)
         }
-        fixRounds++
+        retry = 'fix'
         prompt = () => fixPrompt(spec.command!, c.exitCode, c.output)
         continue
       }

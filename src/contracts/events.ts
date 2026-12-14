@@ -9,6 +9,9 @@ import type { HarnessName, TurnResult, Usage } from './workers.ts'
  * files are collected into `<runDir>/output/`. */
 export type RunMode = 'git' | 'folder'
 
+/** Why the worker is trying again. A retry is spent when the turn starts, even if later interrupted. */
+export type WorkerRetry = 'fix' | 'reminder'
+
 export type EventBody =
   /** `maxDepth`: how deep leads may nest in this run (`sous run --max-depth`); absent means DEFAULT_MAX_LEAD_DEPTH.
    * `definitions`: a goal run's agents file (`sous run --agents`); a graph run's definitions are in its `graph`.
@@ -26,7 +29,7 @@ export type EventBody =
   /** `startTime`: the leader's start time (procStartTime in run/log.ts), so a reused pid is not mistaken for it.
    * `recovery`: the turn continues (or restarts) one that a supervisor stop cut short. `model`: the model sous passed to
    * the harness; absent, the harness ran on its own default. */
-  | { type: 'turn.started'; node: string; turn: number; mode: 'start' | 'resume'; harness?: HarnessName; agent?: string; model?: string; pid: number; startTime?: string; outFile: string; errFile: string; prompt?: string; recovery?: boolean }
+  | { type: 'turn.started'; node: string; turn: number; mode: 'start' | 'resume'; harness?: HarnessName; agent?: string; model?: string; pid: number; startTime?: string; outFile: string; errFile: string; prompt?: string; recovery?: boolean; retry?: WorkerRetry }
   | { type: 'turn.session'; node: string; turn: number; sessionId: string }
   | { type: 'turn.interrupted'; node: string; turn: number; reason: string; signal: NodeJS.Signals }
   /** A warning, recorded once per turn: the turn's output file has not grown since `since` (its start, or its last

@@ -4,10 +4,9 @@
 // and checks, and wait. Ctrl-C and the shutdown in `finally` stop every process group.
 import { mkdirSync } from 'node:fs'
 import { basename, join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import type { CreateLeadRunner, Event, HarnessName, NodeSpec, WorkerAdapter } from '../contracts/index.ts'
 import type { Unavailable } from '../definitions/index.ts'
-import { budgetRefusal, childrenOf, completedText, fold, isFinal, openLog, overBudget } from '../run/index.ts'
+import { budgetRefusal, childrenOf, completedText, fold, isFinal, openLog, overBudget, watchChanges } from '../run/index.ts'
 import { askApprovals, createChecks } from './checks.ts'
 import { readCommands, unreadUrgent } from './commands.ts'
 import { createLeads } from './leads.ts'
@@ -47,7 +46,7 @@ export type SupervisorOutcome = 'completed' | 'failed' | 'interrupted' | 'budget
 const MAX_CONCURRENT = 4
 /** How often `<runDir>/commands/` is checked for the person's `sous answer`, `sous approve` and `sous cancel`, and
  * workers' `send` and `receive`. */
-const POLL_MS = 200
+const POLL_MS = 1000
 
 export async function runSupervisor(opts: SupervisorOptions): Promise<SupervisorOutcome> {
   let afterAppend: ((event: Event) => void) | undefined
@@ -124,7 +123,11 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
 
   /** Ctrl-C (or SIGTERM) stops the run; a second one while it stops kills every group still being stopped. */
   const onSignal = () => {
-    if (!signal.aborted) return stop()
+    if (!signal.aborted) {
+      stop()
+      wakeUp()
+      return
+    }
     const groups = [turns.live, turns.terminations, checks.groups.live, checks.groups.terminations]
     for (const pid of new Set(groups.flatMap((g) => [...g.keys()]))) {
       try {
@@ -156,6 +159,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
   const leadTurns = new Map<string, Promise<void>>()
   const tasks = () => [...[...inFlight.values()].map((f) => f.done), ...(merging ? [merging] : []), ...splitting.values(), ...leadTurns.values()]
 
+  const stopWatching = watchChanges(commandsDir, () => wakeUp())
   process.on('SIGINT', onSignal)
   process.on('SIGTERM', onSignal)
   let failed: unknown
@@ -236,7 +240,8 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
           .catch((err) => { if (!signal.aborted && !isFinal(nodeNow(id))) leads.abandon(current(), id, `supervisor error: ${(err as Error).message}`) })
           .finally(() => leadTurns.delete(id)))
       }
-      askApprovals(log, nodes)
+      if (changed()) continue
+      askApprovals(log, state)
       if (changed()) continue
 
       const hold = nodes.some((n) => n.status === 'merging') ? results.holdForMerge() : undefined
@@ -276,7 +281,12 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
         continue
       }
       const woken = new Promise<void>((resolve) => (wakeUp = resolve))
-      await Promise.race([...tasks(), woken, sleep(POLL_MS)])
+      const timer = setTimeout(wakeUp, POLL_MS)
+      try {
+        await Promise.race([...tasks(), woken])
+      } finally {
+        clearTimeout(timer)
+      }
     }
   } catch (err) {
     failed = err
@@ -293,6 +303,7 @@ export async function runSupervisor(opts: SupervisorOptions): Promise<Supervisor
         errors.push(err)
       }
     }
+    stopWatching()
     await attempt(stop)
     await attempt(async () => {
       while (tasks().length) await Promise.allSettled(tasks())

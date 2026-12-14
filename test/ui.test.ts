@@ -225,6 +225,7 @@ test('sous ui shows what waits for the person (a question, a gate, a split) and 
     { type: 'merge.failed', node: 'm-failed', reason: 'the check failed after the merge' },
   ]
   const log: Event[] = bodies.map((e, i) => ({ seq: i + 1, at: at(i), ...e }))
+  const failure = log.pop()!
   writeFileSync(join(runDir, 'events.jsonl'), log.map((e) => JSON.stringify(e) + '\n').join(''))
   const server = await startUi(ws, (): ParsedTurn => ({ items: [], ended: false }))
   t.after(() => server.close())
@@ -239,7 +240,10 @@ test('sous ui shows what waits for the person (a question, a gate, a split) and 
     { from: 'ship', body: 'Approve: Ship it?', kind: 'gate' },
     { from: 'big', body: 'Approve this split?', kind: 'split' },
   ])
-  const node = (id: string) => run.nodes.find((n: any) => n.id === id)
+  appendFileSync(join(runDir, 'events.jsonl'), JSON.stringify(failure) + '\n')
+  const after = await (await get('/api/run', { run: RUN })).json()
+  assert.deepEqual(after.questions, run.questions.filter((q: any) => q.kind !== 'gate'))
+  const node = (id: string) => after.nodes.find((n: any) => n.id === id)
   const merge = (id: string) => node(id).spans.map((s: any) => [s.kind, s.outcome ?? null, s.end ?? null])
   assert.deepEqual(merge('m-done'), [['merge', 'done', at(15)]])
   assert.deepEqual(merge('m-failed'), [['merge', 'failed', at(16)]])

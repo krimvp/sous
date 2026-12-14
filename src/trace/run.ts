@@ -139,7 +139,7 @@ export const tokensOf = (usages: (Usage | undefined)[]): Tokens => usages.reduce
 export const runTokens = (view: RunView): Tokens => tokensOf(view.nodes.flatMap(usagesOf))
 
 /** A run's view from its event log alone, without reading turn files: usage is as the log recorded it. */
-export const logView = (runDir: string): RunView => viewRun(loadRun(runDir, () => ({ items: [], ended: false }), () => false))
+export const logView = (runDir: string, events?: Event[]): RunView => viewRun(loadRun(runDir, () => ({ items: [], ended: false }), () => false, events))
 
 /** Each turn's cost (`turnCost`): a turn whose harness reports its session's running cost costs what that total grew by
  * since the session's previous turn. */

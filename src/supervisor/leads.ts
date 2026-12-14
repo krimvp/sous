@@ -264,8 +264,9 @@ export function createLeads(deps: LeadsDeps, wake: () => void, createLeadRunner:
       const out = resultsDir()
       const cwd = resultsPlace(id)
       const number = lead.turns.length + 1
-      const t = await turns.run(lead.spec, agent, number, prompt, cwd, sessionId, recovery,
-        { system: HARNESS_LEAD_ROLE, ...(folder ? { readable: [workspace, out] } : {}) })
+      const t = await turns.run(lead.spec, agent, number, prompt, cwd, sessionId, {
+        recovery, lead: { system: HARNESS_LEAD_ROLE, ...(folder ? { readable: [workspace, out] } : {}) },
+      })
       if (signal.aborted || isFinal(nodeNow(id))) return
       if (t.exited?.quiet) return abandon(current(), id, exitedText(number, t.exited))
       if (t.lead || nodeNow(id).turns.find((x) => x.number === number)?.interrupted) continue

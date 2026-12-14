@@ -90,6 +90,7 @@ From another terminal, while the run runs:
 | Command | What it does |
 |---|---|
 | `sous wait [--timeout <s>]` | Block until the run needs you or is over; exit 0 completed, 3 failed, 4 waits for you, 5 stopped, 6 timeout |
+| `sous wait <run-id> --after <seq> --json` | Also return on progress (exit 7). Use the `id` and `seq` from `status --json` |
 | `sous status [--json]` | The run as a tree, what waits for you and the command that answers it, tokens and cost |
 | `sous answer <node> "text"` | Answer a question the run printed, or correct a lead |
 | `sous approve <node>` | Approve a gate or a proposed split |

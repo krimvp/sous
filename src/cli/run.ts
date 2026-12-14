@@ -130,15 +130,16 @@ export async function resumeRun(workspace: string, deps: CliDeps, runId?: string
 function printEnd(workspace: string, id: string, runDir: string): void {
   try {
     if (lockHolder(runDir) !== undefined) return
-    const state = fold(readEvents(runDir))
+    const events = readEvents(runDir)
+    const state = fold(events)
     const result = resultOf(state, runDir)
     if (result) console.log(`result: ${resultText(result)}`)
     const budget = budgetOf(state)
-    const usage = state.status === 'running' && !budget ? undefined : runUsage(runDir, state.maxCost)
+    const usage = state.status === 'running' && !budget ? undefined : runUsage(runDir, state.maxCost, events)
     if (usage) console.log(usageText(usage))
     if (budget) console.log(`${budgetText(budget)}; continue with a higher budget: ${budgetResume(id)}`)
     else if (state.status === 'running') console.log(`stopped; continue with: sous resume ${id}`)
-    const next = nextSteps(state, runDir, runRef(workspace, id))
+    const next = nextSteps(state, runDir, runRef(workspace, id), events)
     if (next) console.log(next)
   } catch {}
 }

@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -17,11 +17,14 @@ test('the package runs from node_modules, and its MCP server and send command ar
   execFileSync(process.execPath, [join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc'), '-p', join(ROOT, 'tsconfig.build.json'), '--outDir', join(pkg, 'dist')])
   cpSync(join(ROOT, 'src', 'ui', 'page.html'), join(pkg, 'dist', 'ui', 'page.html'))
   cpSync(join(ROOT, 'package.json'), join(pkg, 'package.json'))
-  symlinkSync(join(ROOT, 'node_modules'), join(pkg, 'node_modules'))
+  // Inspecting a run and printing help must work without loading the lead provider packages.
   const manifest = JSON.parse(readFileSync(join(pkg, 'package.json'), 'utf8'))
   const bin = join(pkg, manifest.bin.sous)
   for (const file of manifest.files) if (file !== 'dist') assert.ok(existsSync(join(ROOT, file)), `${file} ships`)
 
+  const runs = spawnSync(process.execPath, [bin, 'runs', '--workspace', pkg], { encoding: 'utf8' })
+  assert.equal(runs.status, 0, runs.stderr)
+  assert.match(runs.stdout, /^no runs in /)
   const usage = spawnSync(process.execPath, [bin], { encoding: 'utf8' })
   assert.match(usage.stderr + usage.stdout, /^usage:\n {2}sous run/m)
   assert.equal(spawnSync(process.execPath, [bin, '--version'], { encoding: 'utf8' }).stdout, `${manifest.version}\n`)

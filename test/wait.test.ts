@@ -1,9 +1,11 @@
 // `sous status --json` and `sous wait`: what an agent driving a run reads instead of the run's printed log.
 import assert from 'node:assert/strict'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import fs, { appendFileSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { openLog, procStartTime, writeCommand } from '../src/run/index.ts'
+import { waitRun } from '../src/status/index.ts'
 import { WAIT_EXIT_CODES } from '../src/contracts/index.ts'
 import type { EventBody, RunStatus, RunWait } from '../src/contracts/index.ts'
 import { gitWorkspace } from './helpers/git-repo.ts'
@@ -141,4 +143,59 @@ test('wait exits 3 for a failed run and for one whose lead completed over a fail
   assert.equal(failed.code, WAIT_EXIT_CODES.failed, failed.output)
   assert.deepEqual([json<RunWait>(failed.output).state, json<RunWait>(failed.output).reason], ['failed', 'failed nodes: lead'])
   assert.match((await ran(['status'], workspace)).output, /^run \S+ failed: g\n {2}failed nodes: lead\n/)
+})
+
+test('wait --after follows a run from a status cursor and keeps actionable states ahead of progress', async () => {
+  const workspace = gitWorkspace('sous-cursor-')
+  const id = '20261101T000000Z-aaaa'
+  const { runDir } = handRun(workspace, id, [
+    { type: 'run.created', goal: 'g', workspace, mode: 'folder' },
+    { type: 'node.added', node: { id: 'w', kind: 'work', brief: 'work' }, by: 'graph' },
+  ])
+  const status = json<{ seq: number }>((await ran(['status', id, '--json'], workspace)).output)
+  assert.equal(status.seq, 2)
+  const wait = (after: number) => ran(['wait', id, '--after', String(after), '--json', '--timeout', '0'], workspace)
+  assert.equal((await wait(status.seq)).code, 6)
+  assert.equal((await wait(1.5)).code, 2)
+  assert.equal((await ran(['wait', '--after', '0'], workspace)).code, 2)
+  assert.match((await wait(3)).output, /ahead of/)
+  const progress = await wait(1)
+  assert.equal(progress.code, 7)
+  assert.equal(json<RunWait>(progress.output).wait, 'changed')
+  appendFileSync(join(runDir, 'events.jsonl'), JSON.stringify({ type: 'message', from: 'w', to: 'person', body: 'Which?', mode: 'queue', seq: 3, at: new Date().toISOString() }) + '\n')
+  assert.equal((await wait(2)).code, 4)
+})
+
+test('wait never asks twice when approval is applied as it lists pending commands', async () => {
+  const workspace = gitWorkspace()
+  const runDir = join(workspace, '.sous', 'runs', 'r')
+  const dir = join(runDir, 'commands')
+  mkdirSync(dir, { recursive: true })
+  const log = openLog(runDir)
+  log.append({ type: 'run.created', goal: 'g', workspace, mode: 'folder' })
+  log.append({ type: 'node.added', node: { id: 'release', kind: 'gate', brief: 'Ready?' }, by: 'graph' })
+  log.append({ type: 'message', from: 'release', to: 'person', body: 'Ready?', mode: 'queue' })
+  writeCommand(runDir, { type: 'approve', node: 'release' })
+  const [command] = fs.readdirSync(dir)
+  // Force the supervisor's append and unlink between listing the directory and reading the command.
+  const list = fs.readdirSync
+  fs.readdirSync = new Proxy(list, {
+    apply(target, self, args) {
+      const files = Reflect.apply(target, self, args)
+      if (args[0] === dir && files.includes(command)) {
+        log.append({ type: 'node.completed', node: 'release', summary: 'approved by person', command })
+        rmSync(join(dir, command))
+        log.append({ type: 'run.completed', summary: 'approved' })
+      }
+      return files
+    },
+  })
+  syncBuiltinESMExports()
+  try {
+    assert.equal((await waitRun('r', runDir, '', 1000)).wait, 'completed')
+  } finally {
+    fs.readdirSync = list
+    syncBuiltinESMExports()
+    log.close()
+  }
 })

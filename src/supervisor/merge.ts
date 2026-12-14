@@ -192,7 +192,7 @@ const integrate = async (deps: MergeDeps, spec: NodeSpec, onto: string) => {
       const inbox: InboxMessage[] = given.length ? given : [{ seq: 0, from: SUPERVISOR, body: requestFor(deps, state, id), mode: 'queue' }]
       const prompt = !sessionId ? integratorPrompt(state.goal, ig.spec, path, branch, inbox, agent.instructions)
         : recorded ? recoveryPrompt(given) : inboxPrompt(given)
-      const t = await deps.turns.run(ig.spec, agent, ig.turns.length + 1, prompt, path, sessionId, !!recorded)
+      const t = await deps.turns.run(ig.spec, agent, ig.turns.length + 1, prompt, path, sessionId, { recovery: !!recorded })
       if (deps.signal.aborted) return
       // A node cancelled meanwhile is handled at the top of the loop.
       if (t.exited?.quiet && !isFinal(nodeNow(id))) return mergeFailed(deps, id, `the integrator's ${exitedText(ig.turns.length + 1, t.exited)}`, onto)

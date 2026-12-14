@@ -1,6 +1,6 @@
 // Run state as a pure fold of the event log.
 import { DEFAULT_MAX_LEAD_DEPTH, PERSON } from '../contracts/index.ts'
-import type { ChildSpec, Definitions, Event, GraphFile, HarnessName, LeadResult, NodeSpec, NodeStatus, Role, RunMode, TurnResult, Usage } from '../contracts/index.ts'
+import type { ChildSpec, Definitions, Event, GraphFile, HarnessName, LeadResult, NodeSpec, NodeStatus, Role, RunMode, StatusAsk, TurnResult, Usage, WorkerRetry } from '../contracts/index.ts'
 import { defineAgent, registry } from '../definitions/index.ts'
 
 export interface CheckState {
@@ -18,6 +18,7 @@ export interface TurnState {
   startTime?: string
   /** Continues (or restarts) a turn that a supervisor stop cut short. */
   recovery?: boolean
+  retry?: WorkerRetry
   outFile: string
   errFile: string
   sessionId?: string
@@ -239,6 +240,25 @@ export function childrenOf(state: RunState, id: string | undefined): NodeState[]
   return [...state.nodes.values()].filter((n) => n.spec.parent === id)
 }
 
+/** A failed top-level node makes run.failed inevitable. A lead may still handle its own failed children. */
+export function failedRoot(state: RunState): NodeState | undefined {
+  return childrenOf(state, undefined).find((n) => !n.spec.standing && n.status === 'failed')
+}
+
+/**
+ * The questions the CLI and UI can still act on. A failure can precede the event closing a gate,
+ * especially when a run stopped in between.
+ */
+export function pendingQuestions(state: RunState) {
+  const failed = failedRoot(state)
+  return state.questions.flatMap((q) => {
+    const node = state.nodes.get(q.from)
+    if (isFinal(node) || (failed && node?.spec.kind === 'gate')) return []
+    const kind: StatusAsk['kind'] = node?.spec.kind === 'gate' ? 'gate' : node && awaitsSplitApproval(node) ? 'split' : 'question'
+    return [{ ...q, kind }]
+  })
+}
+
 /** The lead's check children that failed (not cancelled) with no check child added after them that passed: a lead may
  * complete over them, and its completion says so. */
 export function failedChecks(state: RunState, lead: string): string[] {
@@ -321,7 +341,7 @@ export function fold(events: readonly Event[]): RunState {
         // A worker's turn takes its inbox; a lead's inbox is taken by its deliveries.
         const took = node && node.spec.kind !== 'lead' && node.inbox.length ? node.inbox : undefined
         node?.turns.push({
-          number: e.turn, mode: e.mode, harness: e.harness, agent: e.agent, pid: e.pid, startTime: e.startTime, recovery: e.recovery,
+          number: e.turn, mode: e.mode, harness: e.harness, agent: e.agent, pid: e.pid, startTime: e.startTime, recovery: e.recovery, retry: e.retry,
           outFile: e.outFile, errFile: e.errFile, ended: false, ...(took ? { took } : {}),
         })
         if (node && node.spec.kind !== 'lead') Object.assign(node, { inbox: [], read: undefined })

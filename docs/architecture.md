@@ -90,8 +90,8 @@ src/cli.ts (cli, adapters, lead)                    src/mcp.ts (commands, run, c
   the supervisor sees only the `WorkerAdapter` and `LeadRunner` contracts. Tests run the real supervisor with the fakes
   in `test/helpers/`.
 - **The CLI gets the adapters and the lead runner from the program.** `CliDeps` (`cli/deps.ts`) names what
-  `src/cli.ts` gives `main`. `src/cli.ts` is the only file that imports `adapters` and `lead`; it imports them only
-  when it runs as the program. `test/helpers/sous-fake.ts` runs the same `main` with the fake adapter and the scripted
+  `src/cli.ts` gives `main`. `src/cli.ts` is the only file that imports `adapters` and `lead`; it loads them on demand for
+  `run`, `resume`, `doctor`, `ui` and `export`. Short commands such as `status` and `receive` skip the model providers. `test/helpers/sous-fake.ts` runs the same `main` with the fake adapter and the scripted
   lead runner.
 - **Only `lead/` uses the Pi packages** (`@earendil-works/pi-durable`, `pi-ai`, `chord`), the only runtime
   dependencies. It imports only `contracts`. `git grep earendil-works src` lists `lead/` files only.
@@ -100,6 +100,35 @@ src/cli.ts (cli, adapters, lead)                    src/mcp.ts (commands, run, c
   again when it reads the file. Only the supervisor appends to the log of a running run.
 - **Traces, status and the UI only read.** `trace/`, `status/` and `ui/` read the log with `run/`'s reader and fold it with `run/`'s fold,
   the same ones the supervisor uses.
+
+### Review of local coordination
+
+Keep scheduling, recovery and merges in the same supervisor. They depend on the same ordering. For example, a
+worker can read a correction and exit before the supervisor sees its read command. Draining commands at the end
+of the turn lets the supervisor settle that result once. A second delivery service inside the run would need
+to agree with this ordering on every crash. The file log already supplies a sequence and a recovery point.
+
+| Boundary | Invariant | How to check it |
+|---|---|---|
+| Worker and supervisor | A send belongs to one turn. A cancelled receive leaves later messages alone. | `test/send.test.ts` exercises CLI processes, MCP stdio and the final command drain. |
+| Retry policy and recovery | Only a retry that starts spends an attempt. Restarting cannot replenish it. | `test/resume.test.ts` interrupts a fix and a result reminder. |
+| Checks and gates | A failed top-level node rules out success. A lead can still resolve a failed child. | `test/resume.test.ts` and `test/ui.test.ts` cover gates across failure and restart. |
+| Observer and run | Each status response reflects one log prefix. Notifications prompt a fresh read. | `test/wait.test.ts` covers old, current and invalid cursors, decisions, timeouts and stopped runs. |
+
+For a focused pass, run `node --test test/send.test.ts test/resume.test.ts test/wait.test.ts test/ui.test.ts`.
+
+**Where Comitia fits.** An outside agent can observe a local run using `wait --after`. The next step for
+[#40](https://github.com/krimvp/sous/issues/40) would be an opt-in, read-only bridge that publishes selected events
+under a stable run ID and sequence. A snapshot can skip intermediate events, so the bridge would need to replay
+the log and checkpoint only after delivery. Keep prompts, tool output and credentials local by default. Remote
+steering needs a separate identity and authorization design.
+
+**Remaining risks.** Before allowing untrusted workers, isolate the supervisor's files from worker writes
+([#43](https://github.com/krimvp/sous/issues/43)). Before relying on unattended crash recovery, address
+concurrent stale-lock takeover ([#33](https://github.com/krimvp/sous/issues/33)) and check processes surviving
+a killed supervisor ([#34](https://github.com/krimvp/sous/issues/34)). For large runs, measure repeated full
+log folds under load before adding snapshots or incremental state. Any optimization needs a replay test against
+the full fold.
 
 ## The modules
 
@@ -144,7 +173,8 @@ It reads and checks; it runs nothing.
 A run as data. `log.ts` owns `events.jsonl` and the lock: `openLog` takes the lock and appends (one `fsync` per
 event), `readEvents` reads, `lockHolder` says whether a live supervisor holds the run (`liveStatus`: a run not over without one is `stopped`),
 `writeCommand` writes a command
-file, `listRuns` lists a workspace's runs. `state.ts` is `fold`, a pure function from the events to `RunState`, with
+file, `listRuns` lists a workspace's runs. `changes.ts` watches the log and command directory, with timed rechecks
+when notifications are missed. `state.ts` is `fold`, a pure function from the events to `RunState`, with
 helpers over it (`isFinal`, `childrenOf`, `ancestors`, `roleAgent`, `childNode`), and the cost budget's rules
 (`turnCost`, the one rule for a turn's cost; `overBudget`, `usd`, `budgetResume`, `budgetRefusal`). The CLI opens a new run's log to write
 its first events (`run.created`, `node.added`) before the supervisor starts; after that only the supervisor appends.
@@ -184,7 +214,7 @@ The only writer of a run's state. `index.ts` exports `runSupervisor`, `Superviso
 | `groups.ts` | Process groups, with no run state: `stopGroup`, `groupExists`, and `createGroups`, the table of live groups that the module which starts them keeps. |
 | `policy.ts` | What a lead may do: `refusal` and `accepted` for each tool call, and the `notesFor` and `depthOf` a brief states. Pure functions of `RunState`. |
 | `commands.ts` | `readCommands(log, commandsDir)`: applies each command file once, checked again against the run as it is; `unreadUrgent`, the urgent message that stops a node's running turn or check; `SUPERVISOR`, the sender of the supervisor's own messages. |
-| `checks.ts` | `createChecks`: `run` (one shell check in its own process group, recorded with `check.ended`), `runNode` (a check node, in the folder it is given), `interrupt` (stop a worker's acceptance check for an urgent message). Owns the table of running checks. `askApprovals`: a ready gate asks the person. |
+| `checks.ts` | `createChecks`: `run` (one shell check in its own process group, recorded with `check.ended`), `runNode` (a check node, in the folder it is given), `interrupt` (stop a worker's acceptance check for an urgent message). Owns the table of running checks. `askApprovals` raises ready gates or closes unfinished ones after a top-level failure. |
 | `turns.ts` | `createTurns`: `run` (one worker turn through its adapter, or a lead's turn on a CLI harness: start, session, stall, end) and `resumable` (the session a node's next turn resumes: its last established one, else none, and the messages the turns after it took). Owns the table of running turns. Also `agentOf`, `turnAlive` (whether a turn an earlier supervisor started still runs), `ask` (a worker's question to its parent), `MAX_RECOVERIES`. |
 | `work.ts` | `runWork(deps, spec, place)`: a work node's life in the place it is given (turns, messages, result reminders, recoveries, its acceptance check with fix rounds); returns the summary of an accepted `done`. `Place`, `WorkDeps`. |
 | `results.ts` | `createResults`: the integration worktree (`integrationTree`), where the results gather (`resultsDir`), where a work node works (`placeFor`: its worktree, or folder mode's folder) and where a node that works in the results runs (`resultsPlace`), and `holdForMerge` and `holdForCheck`: one merge, or any number of check nodes, never both. |
@@ -240,8 +270,8 @@ reading of the log per request. It only reads.
 ### status
 
 A run's status as `sous status --json` and `sous wait` report it. `status.ts` has `runStatus` (a `RunStatus` from the
-fold, the lock, the running turns' output files and the command files not yet applied), `waitRun` (polls it until the
-run needs the person or is over), and the parts `sous run` prints at its end: `resultOf`, `runUsage`, `budgetOf`,
+fold, the lock, the running turns' output files and the command files not yet applied), `waitRun` (wakes on log writes and
+rechecks liveness, pending questions and the optional event cursor), and the parts `sous run` prints at its end: `resultOf`, `runUsage`, `budgetOf`,
 `nextSteps`. It only reads; the CLI renders it (`cli/status.ts`, `cli/wait.ts`).
 
 ### cli

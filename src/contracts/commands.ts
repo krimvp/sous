@@ -4,7 +4,7 @@
 export type Command =
   | { type: 'answer'; node: string; text: string }
   | { type: 'approve' | 'cancel'; node: string }
-  | { type: 'send'; from: string; to: string; text: string }
+  | { type: 'send'; from: string; turn: number; to: string; text: string }
   | { type: 'receive'; node: string; turn: number; upTo: number }
 
 /** A person's command: an answer, an approval or a cancel. */

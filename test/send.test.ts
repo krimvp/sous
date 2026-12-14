@@ -138,7 +138,7 @@ test('a message the run moved past is refused when the supervisor applies it, an
     { calls: [{ tool: 'complete', summary: 'all done' }] },
   ], (e, runDir) => {
     // As if a sent this just before b merged: the command reaches the supervisor after b completed.
-    if (e.type === 'merge.done' && e.node === 'b') writeCommand(runDir, { type: 'send', from: 'a', to: 'b', text: 'Use greet.' })
+    if (e.type === 'merge.done' && e.node === 'b') writeCommand(runDir, { type: 'send', from: 'a', turn: 1, to: 'b', text: 'Use greet.' })
   })
   assert.equal(outcome, 'completed')
   assert.match(prompts('a')[1], /^Message from supervisor:\nYour message to b was not delivered: b is already completed/)
@@ -151,7 +151,7 @@ test('the supervisor holds a worker to 5 messages even when it writes more befor
     ...Array.from({ length: 10 }, () => finish),
   ], (e, runDir) => {
     if (e.type !== 'turn.started' || e.node !== 'a' || e.turn !== 1) return
-    for (let i = 1; i <= 6; i++) writeCommand(runDir, { type: 'send', from: 'a', to: 'lead', text: `update ${i}` })
+    for (let i = 1; i <= 6; i++) writeCommand(runDir, { type: 'send', from: 'a', turn: 1, to: 'lead', text: `update ${i}` })
   })
   assert.equal(outcome, 'completed')
   assert.equal(events.filter((e) => e.type === 'message' && e.sent).length, 5)
@@ -213,8 +213,8 @@ test('sous send checks whom a worker may tell, and hands a message to the superv
   assert.deepEqual(sous('b', ' '), [1, 'not sent: the message must be non-empty text'])
   assert.deepEqual(sous('b', 'hi', { SOUS_RUN_DIR: runDir, SOUS_NODE: 'L', SOUS_TURN: '1' }), [1, 'not sent: L is not a worker of the tree, so it cannot send'])
   assert.deepEqual(sous('b', 'hi', {}), [1, 'sous: sous send is for a worker inside a run: SOUS_RUN_DIR, SOUS_NODE and SOUS_TURN are not set'])
-  assert.deepEqual(sous('b', 'The API is greet(name).'), [0, 'sent to b; it reads it when its current turn ends, and nobody answers within yours'])
-  assert.deepEqual(sous('b', '--force is required now'), [0, 'sent to b; it reads it when its current turn ends, and nobody answers within yours'])
+  assert.deepEqual(sous('b', 'The API is greet(name).'), [0, 'queued for b. Workers can receive during a turn. No reply is guaranteed.'])
+  assert.deepEqual(sous('b', '--force is required now'), [0, 'queued for b. Workers can receive during a turn. No reply is guaranteed.'])
   assert.deepEqual(commands(runDir).map((c) => c.text).sort(), ['--force is required now', 'The API is greet(name).'])
 
   const sent = (n: number): EventBody[] => Array.from({ length: n }, () => ({ type: 'message', from: 'a', to: 'L', body: 'x', mode: 'queue', sent: true }))
@@ -237,8 +237,9 @@ test('sous receive returns what waits for a worker once, waits for a message whe
   assert.deepEqual(sous(['1']), [0, 'No messages.'])
   assert.ok(Date.now() - started >= 900, 'it waited for a message')
   assert.deepEqual(sous([], 'L'), [1, 'cannot receive: L is not a worker of the tree'])
-  assert.deepEqual(sous([], 'a', '2'), [0, 'No messages.'], 'a turn not recorded yet waits')
-  assert.deepEqual(sous([], 'a', '0'), [1, 'cannot receive: turn 0 of a is over'])
+  assert.deepEqual(sous([], 'a', '2'), [1, 'cannot receive: turn 2 of a is over or invalid'])
+  assert.deepEqual(sous([], 'b', '1'), [0, 'No messages.'], 'a turn not recorded yet waits')
+  assert.deepEqual(sous([], 'a', '0'), [1, 'cannot receive: turn 0 of a is over or invalid'])
   for (const bad of ['-5', '61', '0x10', 'soon']) assert.equal(sous([bad])[0], 2, bad)
 })
 
@@ -252,10 +253,15 @@ test('a receive from a turn that is over takes nothing, and messages read in a t
     ...Array.from({ length: 8 }, (): FakeLeadStep => ({ calls: [{ tool: 'complete', summary: 'all done' }] })),
   ], (e, runDir) => {
     // A process left over from b's first turn tries to take messages during its second.
-    if (e.type === 'turn.started' && e.node === 'b' && e.turn === 2) writeCommand(runDir, { type: 'receive', node: 'b', turn: 1, upTo: 10_000 })
+    if (e.type === 'turn.started' && e.node === 'b' && e.turn === 2) {
+      writeCommand(runDir, { type: 'receive', node: 'b', turn: 1, upTo: 10_000 })
+      writeCommand(runDir, { type: 'send', from: 'b', turn: 1, to: 'lead', text: 'obsolete' })
+      writeCommand(runDir, { type: 'receive', node: 'b', turn: 2, upTo: 10_000 })
+    }
   })
   assert.equal(outcome, 'completed')
   assert.match(prompts('b')[1], /^Message from a:\nUse greet\(name\)\./)
+  assert.ok(!events.some((e) => e.type === 'message' && e.body === 'obsolete'))
   assert.deepEqual(events.flatMap((e) => (e.type === 'inbox.read' ? [e.turn] : [])), [1])
 })
 
@@ -281,7 +287,7 @@ test("sous's MCP server offers send to a worker's lead and siblings, and writes 
       content: [{ type: 'text', text: 'not sent: c is not your lead or a sibling; you may send to L, b' }], isError: true,
     })
     assert.equal((await call(4, 'tools/call', { name: 'send', arguments: { to: 'L', body: 'Interface settled.' } })).result.isError, false)
-    assert.deepEqual(commands(runDir), [{ type: 'send', from: 'a', to: 'L', text: 'Interface settled.' }])
+    assert.deepEqual(commands(runDir), [{ type: 'send', from: 'a', turn: 1, to: 'L', text: 'Interface settled.' }])
     assert.deepEqual((await call(7, 'tools/call', { name: 'receive', arguments: { wait_seconds: 0 } })).result, {
       content: [{ type: 'text', text: 'No messages.' }], isError: false,
     })
@@ -316,6 +322,8 @@ test("sous's MCP server refuses arguments of the wrong type instead of convertin
     assert.deepEqual(await call(2, 'send', { to: ['b'], body: 'hi' }), refused('send takes to and body as text'))
     assert.deepEqual(await call(3, 'send', { body: 'hi' }), refused('send takes to and body as text'))
     assert.deepEqual(await call(4, 'receive', { wait_seconds: '60' }), refused('receive takes wait_seconds as a number'))
+    for (const wait_seconds of [-1, 61]) assert.ok((await call(6, 'receive', { wait_seconds })).isError)
+    assert.ok((await call(7, 'receive', [])).isError)
     assert.equal(existsSync(join(runDir, 'commands')) && commands(runDir).length, false, 'nothing was sent or read')
     assert.deepEqual(await call(5, 'receive', {}), { content: [{ type: 'text', text: 'No messages.' }], isError: false })
   } finally {
@@ -330,3 +338,53 @@ test('the MCP server refuses to start without a worker identity', () => {
   assert.match(r.stderr, /SOUS_RUN_DIR, SOUS_NODE and SOUS_TURN must be set/)
 })
 
+
+test('a worker process left behind after its turn cannot send from the next one', () => {
+  const runDir = runWithTree([
+    { type: 'turn.ended', node: 'a', turn: 1, exitCode: 0, signal: null },
+    { type: 'turn.started', node: 'a', turn: 2, mode: 'resume', pid: 123, outFile: '/dev/null', errFile: '/dev/null' },
+  ])
+  for (const turn of ['1', '0', 'NaN', '3', '99']) {
+    const r = spawnSync(process.execPath, [CLI, 'send', 'L', 'old'], {
+      encoding: 'utf8', env: { ...process.env, SOUS_RUN_DIR: runDir, SOUS_NODE: 'a', SOUS_TURN: turn },
+    })
+    assert.equal(r.status, 1, r.stdout)
+    assert.match(r.stderr, /not sent: .*turn/)
+  }
+  assert.ok(!existsSync(join(runDir, 'commands')))
+})
+
+test('cancelled MCP receive leaves the next message for the worker and closing stdin stops pending waits', async (t) => {
+  const runDir = runWithTree()
+  const server = spawn(process.execPath, [MCP], { env: { ...process.env, SOUS_RUN_DIR: runDir, SOUS_NODE: 'a', SOUS_TURN: '1' } })
+  t.after(() => server.kill())
+  const exited = once(server, 'exit')
+  const lines = createInterface({ input: server.stdout })[Symbol.asyncIterator]()
+  const write = (req: object) => server.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...req }) + '\n')
+  const read = async () => JSON.parse((await lines.next()).value)
+  const receive = (id: number, wait_seconds: number) => write({ id, method: 'tools/call', params: { name: 'receive', arguments: { wait_seconds } } })
+  receive(1, 5)
+  write({ method: 'notifications/cancelled', params: { requestId: 1 } })
+  write({ id: 2, method: 'ping' })
+  assert.equal((await read()).id, 2)
+  const log = openLog(runDir)
+  log.append({ type: 'message', from: 'L', to: 'a', mode: 'queue', body: 'fresh' })
+  log.close()
+  await new Promise((resolve) => setTimeout(resolve, 400))
+  receive(3, 0)
+  const answer = await read()
+  assert.equal(answer.id, 3)
+  assert.match(answer.result.content[0].text, /fresh/)
+  assert.equal(commands(runDir).length, 1)
+  receive(4, 60)
+  server.stdin.end()
+  assert.equal(await Promise.race([exited.then(() => 'closed'), new Promise((r) => setTimeout(r, 1500, 'timeout').unref())]), 'closed')
+})
+
+test('a pending receive pointing past the inbox cannot hide a new message', () => {
+  const runDir = runWithTree([{ type: 'message', from: 'L', to: 'a', body: 'visible', mode: 'queue' }])
+  writeCommand(runDir, { type: 'receive', node: 'a', turn: 1, upTo: 10_000 })
+  const r = spawnSync(process.execPath, [CLI, 'receive'], { encoding: 'utf8',
+    env: { ...process.env, SOUS_RUN_DIR: runDir, SOUS_NODE: 'a', SOUS_TURN: '1' } })
+  assert.match(r.stdout, /Message from L:\nvisible/)
+})

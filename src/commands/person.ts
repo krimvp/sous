@@ -1,7 +1,7 @@
 // What a person asks of a running run, `sous answer`, `approve` and `cancel`: whether it applies to the run as it is.
 import { INTEGRATOR, roleNode, SPLITTER } from '../contracts/index.ts'
 import type { PersonCommand } from '../contracts/index.ts'
-import { awaitsSplitApproval, isFinal } from '../run/index.ts'
+import { awaitsSplitApproval, failedRoot, isFinal } from '../run/index.ts'
 import type { RunState } from '../run/index.ts'
 
 /** Why a person's answer, approval or cancel does not apply to the run as it is, if it does not: `sous answer`,
@@ -18,6 +18,8 @@ export function commandRefusal(state: RunState, cmd: PersonCommand): string | un
     if (kind === 'check') return `node ${id} is a check, which reads no messages`
     if (typeof cmd.text !== 'string' || !cmd.text.trim()) return 'the answer is empty'
   } else if (cmd.type === 'approve') {
+    const failed = kind === 'gate' && failedRoot(state)
+    if (failed) return `cannot approve ${id} because ${failed.spec.id} failed`
     if (kind === 'gate' && node.status !== 'waiting') return `gate ${id} is not waiting for approval yet`
     if (kind !== 'gate' && !awaitsSplitApproval(node)) return kind === 'lead' ? `lead ${id} has no proposed split waiting for approval` : `node ${id} is not a gate or a lead`
   } else if (standing) {

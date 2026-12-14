@@ -17,14 +17,16 @@ import { wait } from './wait.ts'
 import { worker } from './worker.ts'
 
 /** Run the CLI; returns the process exit code. */
-export async function main(argv: string[], deps: CliDeps): Promise<number> {
+export async function main(argv: string[], runtime: CliDeps | (() => Promise<CliDeps>)): Promise<number> {
+  // Loading the model providers on every send, receive and status dominates short commands.
+  const load = () => typeof runtime === 'function' ? runtime() : runtime
   // A worker's message is text, not options: `sous send b "--force is required now"`.
   if (argv[0] === 'send' || argv[0] === 'receive') return await worker(argv)
   let parsed
   try {
     parsed = parseArgs({ args: argv, allowPositionals: true, options: {
       workspace: { type: 'string' }, 'max-depth': { type: 'string' }, 'max-cost': { type: 'string' }, agents: { type: 'string' }, 'approve-splits': { type: 'boolean' },
-      port: { type: 'string' }, json: { type: 'boolean' }, timeout: { type: 'string' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
+      port: { type: 'string' }, json: { type: 'boolean' }, timeout: { type: 'string' }, after: { type: 'string' }, help: { type: 'boolean', short: 'h' }, version: { type: 'boolean', short: 'v' },
       stat: { type: 'boolean' }, all: { type: 'boolean' }, branches: { type: 'boolean' }, unmerged: { type: 'boolean' }, 'dry-run': { type: 'boolean' },
     } })
   } catch (err) {
@@ -43,6 +45,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
   }
   if (parsed.values.json && command !== 'status' && command !== 'wait') return usageError('--json is for status and wait')
   if (parsed.values.timeout !== undefined && command !== 'wait') return usageError('--timeout is for wait')
+  if (parsed.values.after !== undefined && command !== 'wait') return usageError('--after is for wait')
   if (parsed.values.stat && command !== 'diff') return usageError('--stat is for diff')
   for (const flag of ['all', 'branches', 'unmerged', 'dry-run'] as const) {
     if (parsed.values[flag] && command !== 'clean') return usageError(`--${flag} is for clean`)
@@ -63,11 +66,11 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
           return usageError('--max-depth must be a whole number from 1 to 8')
         }
         announceRoot(workspace, from)
-        return await run(args[0], workspace, deps, { maxDepth, maxCost, agentsFile: parsed.values.agents, approveSplits: parsed.values['approve-splits'] })
+        return await run(args[0], workspace, await load(), { maxDepth, maxCost, agentsFile: parsed.values.agents, approveSplits: parsed.values['approve-splits'] })
       }
       case 'resume':
         if (args.length > 1) return usageError('resume takes at most one argument: a run id')
-        return await resumeRun(workspace, deps, args[0], maxCost)
+        return await resumeRun(workspace, await load(), args[0], maxCost)
       case 'status':
         if (args.length > 1) return usageError('status takes at most one argument: a run id')
         return status(workspace, args[0], parsed.values.json)
@@ -75,7 +78,12 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
         if (args.length > 1) return usageError('wait takes at most one argument: a run id')
         const raw = parsed.values.timeout
         if (raw !== undefined && !/^\d+(\.\d+)?$/.test(raw)) return usageError('--timeout must be a number of seconds')
-        return await wait(workspace, args[0], raw === undefined ? undefined : Number(raw), parsed.values.json)
+        const after = parsed.values.after
+        if (after !== undefined) {
+          if (!/^\d+$/.test(after) || !Number.isSafeInteger(Number(after))) return usageError('--after must be a non-negative event number')
+          if (!args[0]) return usageError('--after needs a run id from sous status --json')
+        }
+        return await wait(workspace, args[0], raw === undefined ? undefined : Number(raw), parsed.values.json, after === undefined ? undefined : Number(after))
       }
       case 'runs':
         if (args.length) return usageError('runs takes no arguments')
@@ -88,14 +96,16 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
       case 'cancel':
         if (args.length < 1 || args.length > 2) return usageError(`${command} takes a node and optionally a run id`)
         return sendCommand(workspace, { type: command, node: args[0] }, args[1])
-      case 'doctor':
+      case 'doctor': {
         if (args.length) return usageError('doctor takes no arguments')
         announceRoot(workspace, from)
+        const deps = await load()
         return await doctor(workspace, deps.leadCredential, deps.loginProblem)
+      }
       case 'export':
         if (args.length < 1 || args.length > 2) return usageError('export takes an exporter (atif or otlp) and optionally a run id')
         if (!['atif', 'otlp'].includes(args[0])) return usageError(`unknown exporter ${args[0]}`)
-        return await exportRun(args[0] as 'atif' | 'otlp', workspace, deps, args[1])
+        return await exportRun(args[0] as 'atif' | 'otlp', workspace, await load(), args[1])
       case 'diff':
         if (args.length > 1) return usageError('diff takes at most one argument: a run id')
         return diff(workspace, args[0], parsed.values.stat ?? false)
@@ -109,6 +119,7 @@ export async function main(argv: string[], deps: CliDeps): Promise<number> {
         const port = parsed.values.port ?? '0'
         if (args.length) return usageError('ui takes no arguments')
         if (!/^\d+$/.test(port) || Number(port) > 65535) return usageError('--port must be a number from 0 to 65535')
+        const deps = await load()
         const ui = await startUi(workspace, (h, raw) => deps.getAdapter(h).parse(raw), Number(port))
         console.log(`sous ui: ${ui.url}\n(Ctrl-C stops it)`)
         // Serves until the process is stopped.

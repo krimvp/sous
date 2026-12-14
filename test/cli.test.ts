@@ -613,3 +613,20 @@ test('sous run refuses a graph lead node or a goal when the lead has no credenti
     assert.equal(runDirOf(workspace), undefined, 'no run was created')
   }
 })
+
+test('a lead completing over failed checks does not recommend merging the branch', async () => {
+  const workspace = gitWorkspace()
+  const lead = fakeLeadPlan([
+    { calls: [{ tool: 'spawn', children: [
+      { id: 'w', kind: 'work', brief: fakePlan([{ write: { 'file.txt': 'draft' }, result: { status: 'done', summary: 'draft' } }]) },
+      { id: 'check', kind: 'check', command: 'false', needs: ['w'] },
+    ] }] },
+    {},
+    { calls: [{ tool: 'complete', summary: 'draft only' }] },
+  ])
+  const run = sous(['run', lead], workspace, join(workspace, 'sessions'))
+  await run.exitWithin()
+  assert.match(run.output(), /completed with failed checks/)
+  assert.match(run.output(), /next: sous diff/)
+  assert.doesNotMatch(run.output(), /git merge sous\//)
+})

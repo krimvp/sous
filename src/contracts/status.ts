@@ -54,6 +54,8 @@ export interface StatusAsk {
 
 /** `sous status --json`: the run's state from the fold of its log, the structure `sous status` prints as text. */
 export interface RunStatus {
+  /** Last complete event in this snapshot. Pass back with this run's id to wait --after. */
+  seq: number
   id: string
   state: RunLiveness
   goal: string
@@ -89,8 +91,8 @@ export interface RunStatus {
  * failed check. `failed`: the run failed, or completed with failed checks. `waiting`: something waits for the person
  * that no command sent for it answers yet (`StatusAsk.sent`). `stopped`: the run is not over and its supervisor is gone,
  * also when it stopped at its cost budget (`RunStatus.budget` says so, and `resume` how to raise it).
- * `timeout`: none of these within `--timeout`. */
-export const WAIT_EXIT_CODES = { completed: 0, failed: 3, waiting: 4, stopped: 5, timeout: 6 } as const
+ * `timeout`: none of these within `--timeout`. `changed`: the log advanced past an explicit `--after`. */
+export const WAIT_EXIT_CODES = { completed: 0, failed: 3, waiting: 4, stopped: 5, timeout: 6, changed: 7 } as const
 export type WaitReason = keyof typeof WAIT_EXIT_CODES
 
 /** `sous wait --json`: the run's status when `wait` returned, and why it returned. */

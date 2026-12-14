@@ -40,7 +40,7 @@ JavaScript; a checkout runs the sources directly, so from a checkout `node src/c
 | `  --approve-splits` | Each split the [splitter](#the-splitter) proposes waits for your approval; it needs a possible splitter: an agent named `splitter`, a lead with `roles.splitter` in a graph file, or any agent you define that does not run `lead` (a lead may give it the splitter role) |
 | `sous doctor` | Could a run start here: harnesses on `PATH` with their versions (not whether they are logged in), lead credentials, where leads would run, worker models, git state; exits 0 when a run could start, else says what is missing |
 | `sous status [--json]` | The latest run (or the one named) as a tree, what waits for you, tokens and reported cost, the result and the next steps |
-| `sous wait [--timeout <s>] [--json]` | Blocks until the run needs you or is over; the exit code says which ([below](#watching-and-steering)) |
+| `sous wait [<run-id> --after <seq>] [--timeout <s>] [--json]` | Blocks until the run needs you or is over; the exit code says which ([below](#watching-and-steering)) |
 | `sous runs` | Every run of the workspace, newest first: id, state, start, goal |
 | `sous answer <node> "text"` | Answers a question the run printed, corrects a lead, or changes a proposed split |
 | `sous approve <node>` | Approves a gate, or a proposed split |
@@ -124,16 +124,24 @@ The details: [design: After a run](design.md#after-a-run-diff-and-clean).
   | 4 | waits for you: a question, a gate or a proposed split |
   | 5 | stopped: resume it (or it reached its budget) |
   | 6 | `--timeout` passed |
+  | 7 | The event log advanced past the number given with `--after` |
   | 1, 2 | sous refused the command (no such run, a bad option), and says why |
 
   `--json` prints `status --json` with the reason. An ask you answered does not stop the next `wait` while the run
   applies the answer.
+
+  To show progress between decisions, take `id` and `seq` from `sous status --json` and call
+  `sous wait <id> --after <seq> --timeout 30 --json`. On `changed` (exit 7), display the new snapshot and use its
+  `seq` next time. Multiple events can arrive together. A question, stop or final outcome takes priority.
+  Without `--after` the command skips intermediate progress.
 - **`sous answer`, `approve`, `cancel`** steer the run from any terminal, whether or not it waits; a lead reacts to an
-  answer within seconds.
+  answer within seconds. If a top-level node fails, sous closes unfinished gates and skips their dependants.
+  A lead can still handle a failed child.
 - **`sous resume`** takes over a stopped run (Ctrl-C, a crash): a turn that finished meanwhile is recorded, a turn still
   running is stopped, and an interrupted worker continues its session with a note to re-check the workspace. Finished
   turns, spawns and merges are not repeated. A node whose turn is cut short by a supervisor stop more than 3 times
-  fails. A run keeps its lead and worker models when resumed.
+  fails. A run keeps its lead and worker models, and retries already started still count toward the two fixes
+  for a failed acceptance check and the one reminder for a missing result.
 - **`sous ui`** prints a `127.0.0.1` address with a random token and serves one page: the workspace's runs, each run's
   tree folded by team beside a timeline of every lead's and worker's busy time, merges and checks, and for any node its
   brief, a lead's decisions in order, or a worker's turns with their messages, tool calls and results. It follows a
@@ -254,7 +262,8 @@ lead may do the same for a child lead, naming an agent you defined); its sub-lea
 - **Messages.** While they work, workers may tell a sibling or their lead what the others must know (an interface
   they settled, a file they moved) with a `send` tool (sous's own MCP server, for Claude Code, Codex and Droid) or
   `sous send <to> 'text'` (Pi), and read what they are told, or wait for it, with `receive` / `sous receive [seconds]`.
-  Their lead sees every message, and the run's log keeps them.
+  A successful send means queued. A sibling can receive it during its turn. For a required decision, return
+  `needs_input` with a question. The lead sees every delivered message, and the run's log keeps it.
 - **Your setup.** Workers load no other MCP server and as little of your own setup as each harness allows: no user
   skills, plugins or hooks, and for Claude Code none of your user settings (so your default model, `env`, permission
   rules and hooks do not apply to workers). The project's instructions still apply. Some of your setup still loads:

@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import type { Event, RunStatus, RunWait, StatusAsk, StatusNode, WaitReason } from '../contracts/index.ts'
-import { ancestors, awaitsSplitApproval, budgetResume, completedText, fold, isFinal, liveStatus, overBudget, readEvents } from '../run/index.ts'
+import { ancestors, budgetResume, completedText, fold, liveStatus, logChanges, overBudget, pendingQuestions, readEvents } from '../run/index.ts'
 import type { NodeState, RunState } from '../run/index.ts'
 import { logView, runTokens } from '../trace/index.ts'
 import { branchExists, commitsNotIn } from '../workspace/index.ts'
@@ -21,8 +21,8 @@ export function resultOf(state: RunState, runDir: string): RunStatus['result'] {
 
 /** The run's tokens and the cost its harnesses reported, from the log alone, as the UI totals them, with the run's budget
  * (`maxCost`); nothing when no turn recorded usage and the run has no budget. */
-export function runUsage(runDir: string, maxCost?: number): RunStatus['usage'] {
-  const t = runTokens(logView(runDir))
+export function runUsage(runDir: string, maxCost?: number, events?: Event[]): RunStatus['usage'] {
+  const t = runTokens(logView(runDir, events))
   if (t.costUsd === undefined && !t.unpriced && maxCost === undefined) return undefined
   return maxCost === undefined ? t : { ...t, maxCostUsd: maxCost }
 }
@@ -35,15 +35,15 @@ export function budgetOf(state: RunState): RunStatus['budget'] {
 
 /** For a finished git-mode run, the one line naming what the person may do next: look at the result, merge it, clean
  * up; each only while it still applies. `r` names the run in the commands (`runRef` in src/cli/lookup.ts). */
-export function nextSteps(state: RunState, runDir: string, r: string): string | undefined {
+export function nextSteps(state: RunState, runDir: string, r: string, events?: Event[]): string | undefined {
   if (state.mode === 'folder' || state.status === 'running' || !state.integration) return undefined
   const { branch } = state.integration
   const exists = branchExists(state.workspace, branch)
   const merged = exists && commitsNotIn(state.workspace, branch, ['HEAD']) === 0
-  const leftovers = readEvents(runDir).some((e) => (e.type === 'integration.created' || e.type === 'worktree.created') && existsSync(e.path))
+  const leftovers = (events ?? readEvents(runDir)).some((e) => (e.type === 'integration.created' || e.type === 'worktree.created') && existsSync(e.path))
   const steps = [
     ...(exists ? [`sous diff${r}`] : []),
-    ...(exists && !merged && state.status === 'completed' ? [`git merge ${branch}`] : []),
+    ...(exists && !merged && state.status === 'completed' && !hasFailedChecks(state) ? [`git merge ${branch}`] : []),
     ...(merged ? [`sous clean --branches${r}`] : leftovers ? [`sous clean${r}`] : []),
   ]
   return steps.length ? `next: ${steps.join(', then ')}` : undefined
@@ -52,13 +52,48 @@ export function nextSteps(state: RunState, runDir: string, r: string): string | 
 /** Run `id`'s status now, from its log, its lock, its turns' output files and its waiting command files. `r` names the
  * run in the commands it gives (`runRef` in src/cli/lookup.ts: the id when the workspace has several runs). */
 export function runStatus(id: string, runDir: string, r: string): RunStatus {
+  return describe(id, runDir, r, snapshot(runDir, r))
+}
+
+function hasFailedChecks(state: RunState): boolean {
+  return [...state.nodes.values()].some((n) => !n.spec.parent && !n.spec.standing && n.failedChecks?.length)
+}
+
+/** The facts that can wake a waiter. Leave Git, usage, output stats and the tree for the snapshot we return. */
+function snapshot(runDir: string, r: string) {
+  // The supervisor logs the effect before unlinking the file. If it disappears during this scan,
+  // the subsequent log read includes the effect. Filter files that were still present after being logged.
+  const pending = personCommands(runDir)
   const events = readEvents(runDir)
   const state = fold(events)
   const live = liveStatus(runDir, state)
+  const applied = new Set(events.flatMap((e) => ('command' in e && typeof e.command === 'string' ? [e.command] : [])))
+  const sent = pending.filter((c) => !applied.has(c.file))
+  const waiting = pendingQuestions(state).map((q): StatusAsk => {
+    const { kind } = q
+    const commands: StatusAsk['commands'] = kind === 'gate' ? { approve: `sous approve ${q.from}${r}`, reject: `sous cancel ${q.from}${r}` }
+      : kind === 'split' ? { approve: `sous approve ${q.from}${r}`, answer: `sous answer ${q.from} "<changes>"${r}` }
+      : { answer: `sous answer ${q.from} "<answer>"${r}` }
+    const ask: StatusAsk = { kind, node: q.from, text: q.body, seq: q.seq, commands }
+    const answered = sent.some((c) => c.node === q.from || (c.type === 'cancel' && ancestors(state, q.from).some((a) => a.spec.id === c.node)))
+    if (answered) ask.sent = true
+    return ask
+  })
+  return { events, state, live, waiting }
+}
+
+function describe(id: string, runDir: string, r: string, data: ReturnType<typeof snapshot>): RunStatus {
+  const { events, state, live, waiting } = data
   const now = Date.now()
   const at = new Date(now).toISOString()
   const seconds = (ms: number) => Math.max(0, Math.round(ms / 1000))
   const startedAt = new Map(events.flatMap((e) => (e.type === 'turn.started' ? [[`${e.node} ${e.turn}`, e.at]] : [])))
+  const children = new Map<string | undefined, NodeState[]>()
+  for (const n of state.nodes.values()) {
+    const siblings = children.get(n.spec.parent)
+    if (siblings) siblings.push(n)
+    else children.set(n.spec.parent, [n])
+  }
   const nodes: StatusNode[] = []
   const add = (n: NodeState) => {
     const last = n.turns.at(-1)
@@ -80,29 +115,17 @@ export function runStatus(id: string, runDir: string, r: string): RunStatus {
       } catch {}
     }
     nodes.push(node)
-    for (const c of state.nodes.values()) if (c.spec.parent === n.spec.id) add(c)
+    for (const c of children.get(n.spec.id) ?? []) add(c)
   }
-  for (const n of state.nodes.values()) if (n.spec.parent === undefined) add(n)
+  for (const n of children.get(undefined) ?? []) add(n)
 
-  const sent = sentCommands(runDir, events)
-  const waiting = state.questions.filter((q) => !isFinal(state.nodes.get(q.from))).map((q): StatusAsk => {
-    const node = state.nodes.get(q.from)
-    const kind = node?.spec.kind === 'gate' ? 'gate' : node && awaitsSplitApproval(node) ? 'split' : 'question'
-    const commands: StatusAsk['commands'] = kind === 'gate' ? { approve: `sous approve ${q.from}${r}`, reject: `sous cancel ${q.from}${r}` }
-      : kind === 'split' ? { approve: `sous approve ${q.from}${r}`, answer: `sous answer ${q.from} "<changes>"${r}` }
-      : { answer: `sous answer ${q.from} "<answer>"${r}` }
-    const ask: StatusAsk = { kind, node: q.from, text: q.body, seq: q.seq, commands }
-    const answered = sent.some((c) => c.node === q.from || (c.type === 'cancel' && ancestors(state, q.from).some((a) => a.spec.id === c.node)))
-    if (answered) ask.sent = true
-    return ask
-  })
   const refused = events.flatMap((e) => (e.type === 'command.refused' ? [{ at: e.at, reason: e.reason }] : [])).slice(-3)
   const result = resultOf(state, runDir)
-  const usage = runUsage(runDir, state.maxCost)
+  const usage = runUsage(runDir, state.maxCost, events)
   const budget = budgetOf(state)
-  const next = nextSteps(state, runDir, r)
+  const next = nextSteps(state, runDir, r, events)
   return {
-    id, state: live, goal: state.goal, mode: state.mode,
+    id, seq: events.length, state: live, goal: state.goal, mode: state.mode,
     ...(state.summary !== undefined ? { summary: state.summary } : {}),
     ...(state.reason !== undefined ? { reason: state.reason } : {}),
     ...(result ? { result } : {}),
@@ -115,9 +138,8 @@ export function runStatus(id: string, runDir: string, r: string): RunStatus {
   }
 }
 
-/** The person's answers, approvals and cancels in the run's `commands/` that the supervisor has not applied yet (it
- * records a command's effect, naming its file, before it removes the file). */
-function sentCommands(runDir: string, events: readonly Event[]): { type: string; node: string }[] {
+/** Answers, approvals and cancels currently in the run's `commands/` directory. */
+function personCommands(runDir: string): { file: string; type: string; node: string }[] {
   const dir = join(runDir, 'commands')
   let files: string[]
   try {
@@ -125,11 +147,10 @@ function sentCommands(runDir: string, events: readonly Event[]): { type: string;
   } catch {
     return []
   }
-  const applied = new Set(events.flatMap((e) => ('command' in e && typeof e.command === 'string' ? [e.command] : [])))
-  return files.filter((f) => !applied.has(f)).flatMap((f) => {
+  return files.flatMap((f) => {
     try {
       const cmd = JSON.parse(readFileSync(join(dir, f), 'utf8'))
-      return ['answer', 'approve', 'cancel'].includes(cmd?.type) && typeof cmd.node === 'string' ? [{ type: cmd.type, node: cmd.node }] : []
+      return ['answer', 'approve', 'cancel'].includes(cmd?.type) && typeof cmd.node === 'string' ? [{ file: f, type: cmd.type, node: cmd.node }] : []
     } catch {
       // Removed by the supervisor since it was listed.
       return []
@@ -142,26 +163,35 @@ function summaryOf(n: NodeState): string | undefined {
     (n.checks.length ? n.checks[n.checks.length - 1].output.trimEnd().split('\n').at(-1) : undefined)
 }
 
-const POLL_MS = 500
-
-/** Wait until run `id` needs the person or is over, or `timeoutMs` passes. A run seen without a live supervisor is
- * looked at once more after a poll before it counts as stopped: `sous run` releases the lock for a moment between
- * creating the run and starting its supervisor. */
-export async function waitRun(id: string, runDir: string, r: string, timeoutMs = Infinity): Promise<RunWait> {
+/** Resolve actionable states before progress. Confirm a missing supervisor after the short gap between
+ * creating a run and acquiring its supervisor lock. A file notification cannot shorten that grace period. */
+export async function waitRun(id: string, runDir: string, r: string, timeoutMs = Infinity, after?: number): Promise<RunWait> {
   const deadline = Date.now() + timeoutMs
-  let stoppedBefore = false
-  for (;;) {
-    const s = runStatus(id, runDir, r)
-    const failedChecks = s.nodes.some((n) => n.parent === undefined && !n.standing && n.failedChecks?.length)
-    let reason: WaitReason | undefined
-    if (s.state === 'completed') reason = failedChecks ? 'failed' : 'completed'
-    else if (s.state === 'failed') reason = 'failed'
-    else if (s.state === 'stopped' && stoppedBefore) reason = 'stopped'
-    else if (s.state === 'running' && s.waiting.some((a) => !a.sent)) reason = 'waiting'
-    if (reason) return { ...s, wait: reason }
-    const confirming = s.state === 'stopped'
-    stoppedBefore = confirming
-    if (!confirming && Date.now() >= deadline) return { ...s, wait: 'timeout' }
-    await sleep(confirming ? POLL_MS : Math.min(POLL_MS, deadline - Date.now()))
+  const changes = logChanges(runDir)
+  let confirming = false
+  try {
+    for (;;) {
+      const data = snapshot(runDir, r)
+      const { state, live, waiting, events } = data
+      if (after !== undefined && after > events.length) throw new Error(`--after ${after} is ahead of run ${id} (event ${events.length})`)
+      let reason: WaitReason | undefined
+      if (live === 'completed') reason = hasFailedChecks(state) ? 'failed' : 'completed'
+      else if (live === 'failed') reason = 'failed'
+      else if (live === 'stopped') {
+        if (!confirming) {
+          confirming = true
+          await sleep(500)
+          continue
+        }
+        reason = 'stopped'
+      } else if (waiting.some((a) => !a.sent)) reason = 'waiting'
+      else if (after !== undefined && events.length > after) reason = 'changed'
+      else if (Date.now() >= deadline) reason = 'timeout'
+      if (reason) return { ...describe(id, runDir, r, data), wait: reason }
+      confirming = false
+      await changes.wait(Math.min(1000, deadline - Date.now()))
+    }
+  } finally {
+    changes.close()
   }
 }

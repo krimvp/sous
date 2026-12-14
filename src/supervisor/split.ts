@@ -113,7 +113,7 @@ export function createSplitter(deps: LeadsDeps) {
         splitFor.set(node, id)
         let t
         try {
-          t = await turns.run(sp.spec, runs, sp.turns.length + 1, prompt, cwd, sessionId, !!recorded)
+          t = await turns.run(sp.spec, runs, sp.turns.length + 1, prompt, cwd, sessionId, { recovery: !!recorded })
         } finally {
           splitFor.delete(node)
         }

@@ -18,7 +18,7 @@ export async function worker(argv: string[]): Promise<number> {
     console.error(`sous: sous ${argv[0]} is for a worker inside a run: SOUS_RUN_DIR, SOUS_NODE and SOUS_TURN are not set`)
     return 1
   }
-  const r = argv[0] === 'send' ? workerSend(runDir, node, argv[1], argv[2]) : await workerReceive(runDir, node, Number(turn), seconds)
+  const r = argv[0] === 'send' ? workerSend(runDir, node, Number(turn), argv[1], argv[2]) : await workerReceive(runDir, node, Number(turn), seconds)
   ;(r.ok ? console.log : console.error)(r.text)
   return r.ok ? 0 : 1
 }

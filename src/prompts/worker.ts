@@ -25,7 +25,8 @@ function contactsSection(contacts: { lead?: string; siblings: string[]; max: num
     `You may send to ${whom.filter(Boolean).join(' and ')}${contacts.lead ? '; your lead sees every message' : ''}. At most ${contacts.max} messages.`,
     `Read what others tell you with the receive tool, else run ${SOUS_COMMAND} receive [seconds]: it returns the messages`,
     `waiting for you and can wait up to ${contacts.maxWait} seconds for one, so when a sibling must tell you something before you`,
-    'can go on, wait for it there instead of guessing. Messages you do not read reach you when your turn ends.',
+    'can go on, wait there once. If still blocked, return needs_input with a specific question for your lead.',
+    'Unread messages reach you when your turn ends. A queued send does not guarantee a reply.',
     'Talk to the other agents of this run only this way, not through other tools or services.',
   ].join(' ')]
 }

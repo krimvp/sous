@@ -4,9 +4,8 @@
 // of the log.
 import { readFileSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
-import { setTimeout as sleep } from 'node:timers/promises'
 import type { Command } from '../contracts/index.ts'
-import { fold, isFinal, readEvents, writeCommand } from '../run/index.ts'
+import { fold, isFinal, logChanges, readEvents, writeCommand } from '../run/index.ts'
 import type { InboxMessage, RunState } from '../run/index.ts'
 
 /** Messages a worker may send over the whole run. */
@@ -43,19 +42,21 @@ export function sendRefusal(state: RunState, from: string, to: string, body: unk
 /** How long `receive` may wait for a message. */
 export const MAX_WAIT_SECONDS = 60
 
-/** Why `node` may not receive in turn `turn` now, if it may not: only a worker of the tree, during that turn. */
-function receiveRefusal(state: RunState, node: string, turn: number): string | undefined {
+/** The harness may start just before turn.started is recorded. Only the next turn can be in that gap. */
+function turnRefusal(state: RunState, node: string, turn: number): string | undefined {
   const n = state.nodes.get(node)
   if (!n || n.spec.kind !== 'work' || n.spec.standing) return `${node} is not a worker of the tree`
   if (isFinal(n)) return `${node} is already ${n.status}`
-  // A turn not recorded yet (its harness started before the supervisor logged it) is not over.
   const current = n.turns.at(-1)
-  return (current?.number ?? 0) < turn || (current!.number === turn && !current!.ended) ? undefined : `turn ${turn} of ${node} is over`
+  if (state.status !== 'running' || n.status === 'merging') return `${node} has no running turn`
+  if (Number.isSafeInteger(turn) && turn === (current?.number ?? 0) + 1 && (!current || current.ended)) return undefined
+  if (current?.number === turn && !current.ended && !current.interrupted) return undefined
+  return `turn ${turn} of ${node} is over or invalid`
 }
 
-/** The highest seq that `receive` commands of `node` in turn `turn`, not yet applied, have taken. */
-function pendingReceives(runDir: string, node: string, turn: number): number {
-  let upTo = 0
+/** Pending read cursors. Check each against the actual inbox after reading the log. */
+function pendingReceives(runDir: string, node: string, turn: number): Set<number> {
+  const cursors = new Set<number>()
   let files: string[] = []
   try {
     files = readdirSync(join(runDir, 'commands')).filter((f) => f.endsWith('.json'))
@@ -64,41 +65,51 @@ function pendingReceives(runDir: string, node: string, turn: number): number {
     try {
       // Written by writeCommand, though any file there is read: the checks stay.
       const cmd: Command | null = JSON.parse(readFileSync(join(runDir, 'commands', f), 'utf8'))
-      if (cmd?.type === 'receive' && cmd.node === node && cmd.turn === turn && typeof cmd.upTo === 'number') upTo = Math.max(upTo, cmd.upTo)
+      if (cmd?.type === 'receive' && cmd.node === node && cmd.turn === turn && Number.isSafeInteger(cmd.upTo)) cursors.add(cmd.upTo)
     } catch {} // applied and removed meanwhile: the log has it
   }
-  return upTo
+  return cursors
 }
 
 /** `sous receive` and the MCP tool: the messages waiting for worker `node` in its turn `turn`, waiting up to
  * `waitSeconds` for one. They are taken: the supervisor records them read, so they are not delivered again once the
  * turn ends with a result (a turn cut short gets them again). */
-export async function workerReceive(runDir: string, node: string, turn: number, waitSeconds = 0): Promise<{ ok: boolean; text: string }> {
-  const deadline = Date.now() + Math.min(Math.max(waitSeconds, 0), MAX_WAIT_SECONDS) * 1000
-  for (;;) {
-    // Pending commands first: one applied in between is then in the log. Everything from here to the command written
-    // runs without yielding, so receives in one process never hand out the same message.
-    const pending = pendingReceives(runDir, node, turn)
-    const state = fold(readEvents(runDir))
-    const why = receiveRefusal(state, node, turn)
-    if (why) return { ok: false, text: `cannot receive: ${why}` }
-    const n = state.nodes.get(node)!
-    const taken = Math.max(pending, n.read?.turn === turn ? n.read.upTo : 0)
-    // Until its turn is recorded, what waits goes into that turn's prompt.
-    const waiting: InboxMessage[] = (n.turns.at(-1)?.number ?? 0) < turn ? [] : n.inbox.filter((m) => m.seq > taken)
-    if (waiting.length) {
-      writeCommand(runDir, { type: 'receive', node, turn, upTo: Math.max(...waiting.map((m) => m.seq)) })
-      return { ok: true, text: waiting.map((m) => `Message from ${m.from}:\n${m.body}`).join('\n\n') }
+export async function workerReceive(runDir: string, node: string, turn: number, waitSeconds = 0, signal?: AbortSignal): Promise<{ ok: boolean; text: string }> {
+  if (!(waitSeconds >= 0 && waitSeconds <= MAX_WAIT_SECONDS)) return { ok: false, text: `receive waits from 0 to ${MAX_WAIT_SECONDS} seconds` }
+  const deadline = Date.now() + waitSeconds * 1000
+  const changes = waitSeconds ? logChanges(runDir, signal) : undefined
+  try {
+    for (;;) {
+      signal?.throwIfAborted()
+      // Pending commands first: one applied in between is then in the log. Everything from here to the command written
+      // runs without yielding, so receives in one process never hand out the same message.
+      const pending = pendingReceives(runDir, node, turn)
+      const state = fold(readEvents(runDir))
+      const why = turnRefusal(state, node, turn)
+      if (why) return { ok: false, text: `cannot receive: ${why}` }
+      const n = state.nodes.get(node)!
+      let taken = n.read?.turn === turn ? n.read.upTo : 0
+      for (const m of n.inbox) if (pending.has(m.seq)) taken = Math.max(taken, m.seq)
+      // Until its turn is recorded, what waits goes into that turn's prompt.
+      const waiting: InboxMessage[] = (n.turns.at(-1)?.number ?? 0) < turn ? [] : n.inbox.filter((m) => m.seq > taken)
+      if (waiting.length) {
+        writeCommand(runDir, { type: 'receive', node, turn, upTo: Math.max(...waiting.map((m) => m.seq)) })
+        return { ok: true, text: waiting.map((m) => `Message from ${m.from}:\n${m.body}`).join('\n\n') }
+      }
+      const left = deadline - Date.now()
+      if (!changes || left <= 0) return { ok: true, text: 'No messages.' }
+      await changes.wait(Math.min(left, 1000))
     }
-    if (Date.now() >= deadline) return { ok: true, text: 'No messages.' }
-    await sleep(250)
+  } finally {
+    changes?.close()
   }
 }
 
 /** `sous send` and the MCP tool: check the message against the run's current state and hand it to the supervisor. */
-export function workerSend(runDir: string, from: string, to: string, body: string): { ok: boolean; text: string } {
-  const why = sendRefusal(fold(readEvents(runDir)), from, to, body)
+export function workerSend(runDir: string, from: string, turn: number, to: string, body: string): { ok: boolean; text: string } {
+  const state = fold(readEvents(runDir))
+  const why = sendRefusal(state, from, to, body) ?? turnRefusal(state, from, turn)
   if (why) return { ok: false, text: `not sent: ${why}` }
-  writeCommand(runDir, { type: 'send', from, to, text: body })
-  return { ok: true, text: `sent to ${to}; it reads it when its current turn ends, and nobody answers within yours` }
+  writeCommand(runDir, { type: 'send', from, turn, to, text: body })
+  return { ok: true, text: `queued for ${to}. Workers can receive during a turn. No reply is guaranteed.` }
 }

@@ -4,8 +4,8 @@
 import { spawn } from 'node:child_process'
 import { PERSON, withoutIdentity } from '../contracts/index.ts'
 import type { NodeSpec } from '../contracts/index.ts'
-import { fold, isFinal } from '../run/index.ts'
-import type { EventLog, NodeState } from '../run/index.ts'
+import { failedRoot, fold, isFinal } from '../run/index.ts'
+import type { EventLog, RunState } from '../run/index.ts'
 import { createGroups } from './groups.ts'
 
 /** How much of a check's output it keeps: the last this many bytes. */
@@ -89,8 +89,11 @@ export function createChecks(log: EventLog, graceMs: number, signal: AbortSignal
 }
 
 /** A ready gate asks the person for approval and waits for `sous approve` or `sous cancel`. */
-export const askApprovals = (log: EventLog, nodes: NodeState[]) => {
-  for (const n of nodes) {
-    if (n.spec.kind === 'gate' && n.status === 'ready') log.append({ type: 'message', from: n.spec.id, to: PERSON, body: n.spec.brief ?? '', mode: 'queue' })
+export const askApprovals = (log: EventLog, state: RunState) => {
+  const failed = failedRoot(state)
+  for (const n of state.nodes.values()) {
+    if (n.spec.kind !== 'gate' || isFinal(n)) continue
+    if (failed) log.append({ type: 'node.failed', node: n.spec.id, reason: `approval skipped because ${failed.spec.id} failed` })
+    else if (n.status === 'ready') log.append({ type: 'message', from: n.spec.id, to: PERSON, body: n.spec.brief ?? '', mode: 'queue' })
   }
 }

@@ -3,6 +3,18 @@
 Releases of `@krimvp/sous`. Each release is a PR titled "Release x.y.z" and a `vx.y.z` git tag on its merge commit.
 Add changes under Unreleased as they merge; the release PR renames that heading.
 
+## Unreleased
+
+- `sous status --json` and `sous wait --json` include the last event number, `seq`. Use
+  `sous wait <run-id> --after <seq> --json` to return on progress (exit 7). Existing waits keep their exit codes.
+- `sous wait` no longer repeats a gate when the supervisor applies an approval during a status read.
+- Short commands skip loading model providers. Waiters and the supervisor wake on file changes with timed fallback.
+- Worker messages carry their turn. Superseded sends and invalid read cursors are ignored. Cancelling an MCP
+  receive or closing its input stops pending waits.
+- Worker fix and reminder limits survive a restart for turns recorded by this version (#35).
+- A top-level failure closes unfinished gates (#116). Runs completed with outstanding top-level check failures
+  no longer suggest merging the result.
+
 ## 0.2.1 (2026-11-14)
 
 - **A logged-in Claude Code is all a run needs.** With no lead credential (`OLLAMA_API_KEY`, `ANTHROPIC_API_KEY`,

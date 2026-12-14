@@ -6,7 +6,7 @@ const USAGE = `usage:
   sous run <graph.json | "goal"> [--agents <file>] [--max-depth <n>] [--max-cost <usd>] [--approve-splits] [--workspace <dir>]
   sous resume [run-id] [--max-cost <usd>] [--workspace <dir>]  (--max-cost: stop once the cost turns report reaches it)
   sous status [run-id] [--json] [--workspace <dir>]
-  sous wait [run-id] [--timeout <seconds>] [--json] [--workspace <dir>]  (until the run needs you or is over; exit 0 completed, 3 failed, 4 waits for you, 5 stopped, 6 timeout)
+  sous wait [run-id] [--after <seq>] [--timeout <seconds>] [--json] [--workspace <dir>]  (until the run needs you or is over; exit 0 completed, 3 failed, 4 waits for you, 5 stopped, 6 timeout, 7 changed with --after and a run id)
   sous runs [--workspace <dir>]  (the workspace's runs, newest first)
   sous answer <node> "text" [run-id] [--workspace <dir>]
   sous approve <node> [run-id] [--workspace <dir>]
